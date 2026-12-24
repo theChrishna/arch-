@@ -1,0 +1,268 @@
+import SwiftUI
+
+@main
+struct InstantHotspotApp: App {
+    @StateObject private var ble: BleManager
+    @StateObject private var wifi: WifiJoiner
+
+    init() {
+        let bleManager = BleManager()
+        let wifiJoiner = WifiJoiner()
+        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner)
+        _ble = StateObject(wrappedValue: bleManager)
+        _wifi = StateObject(wrappedValue: wifiJoiner)
+    }
+
+    var body: some Scene {
+        MenuBarExtra {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Instant Hotspot")
+                        .font(.headline)
+                    Spacer()
+                    Circle()
+                        .fill(ble.isConnected ? Color.green : Color.secondary)
+                        .frame(width: 8, height: 8)
+                }
+
+                Group {
+                    LabeledRow("BLE", ble.connectionStatus)
+                    LabeledRow("Paired", ble.isPaired ? "Yes" : "No")
+                    LabeledRow("Hotspot", displayedHotspotLabel)
+                    if let joinStatus = wifi.joinStatus {
+                        LabeledRow("Mac Wi-Fi", joinStatus)
+                    }
+                }
+                .font(.caption)
+
+                Divider()
+
+                if ble.isPaired {
+                    HStack(spacing: 8) {
+                        Button("ON") {
+                            wifi.clearStatus()
+                            ble.sendOn()
+                            if wifi.autoConnectEnabled && !wifi.hasSavedCredentials {
+                                ble.requestApCreds()
+                            }
+                        }
+                        .disabled(!ble.isConnected || ble.isBusy || wifi.isJoining)
+
+                        Button("OFF") {
+                            wifi.cancelJoin()
+                            wifi.clearStatus()
+                            ble.sendOff()
+                        }
+                        .disabled(!ble.isConnected || ble.isBusy)
+
+                        Button("Refresh") { ble.sendStatus() }
+                            .disabled(!ble.isConnected || ble.isBusy)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Toggle("Connect this Mac after turning on", isOn: $wifi.autoConnectEnabled)
+                        .font(.caption)
+                        .onChange(of: wifi.autoConnectEnabled) { _, enabled in
+                            if enabled {
+                                wifi.requestLocationPermissionIfNeeded()
+                                if !wifi.hasSavedCredentials {
+                                    wifi.showCredentialEditor = true
+                                }
+                            } else {
+                                wifi.cancelJoin()
+                                wifi.clearStatus()
+                            }
+                        }
+
+                    if wifi.autoConnectEnabled {
+                        if wifi.showCredentialEditor || (!wifi.hasSavedCredentials && !ble.isConnected) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Hotspot Wi-Fi (manual backup, stored in Keychain):")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                TextField("Hotspot name (SSID)", text: $wifi.ssidInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                SecureField("Password", text: $wifi.passwordInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                HStack {
+                                    Button("Save") {
+                                        wifi.saveCredentials(ssid: wifi.ssidInput, password: wifi.passwordInput)
+                                        if wifi.hasSavedCredentials && wifi.joinError == nil {
+                                            wifi.passwordInput = ""
+                                            wifi.showCredentialEditor = false
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(wifi.ssidInput.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                                    if wifi.hasSavedCredentials || ble.isConnected {
+                                        Button("Cancel") {
+                                            wifi.passwordInput = ""
+                                            wifi.showCredentialEditor = false
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        } else {
+                            HStack {
+                                Text("Hotspot Wi-Fi: \(wifi.savedHint)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button("Sync") {
+                                    ble.requestApCreds()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                                .disabled(!ble.isConnected || ble.isBusy)
+                                Button("Edit") {
+                                    wifi.showCredentialEditor = true
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                                if wifi.hasSavedCredentials {
+                                    Button("Forget") {
+                                        wifi.forgetCredentials()
+                                        wifi.ssidInput = ""
+                                        wifi.passwordInput = ""
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption2)
+                                }
+                            }
+                        }
+
+                        if !wifi.locationPermissionGranted {
+                            Button("Allow Location for Wi-Fi Scanning") {
+                                wifi.requestLocationPermissionIfNeeded()
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                } else {
+                    Text("1. On your phone, tap Enable Pairing (2 min).")
+                        .font(.caption)
+                    Text("2. Click Pair below, then type the 6-digit code into your phone.")
+                        .font(.caption)
+                    if let code = ble.pairingCode {
+                        Text(code)
+                            .font(.system(size: 28, weight: .bold, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(0.12))
+                            .cornerRadius(8)
+                    }
+                    Button(ble.pairingActive ? "Restart Pair" : "Pair") {
+                        ble.startPair()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isConnected)
+                }
+
+                Divider()
+
+                LabeledRow("Last result", ble.lastResult)
+                    .font(.caption2)
+                if ble.lastError != "None" {
+                    Text("Error: \(ble.lastError)")
+                        .font(.caption2)
+                        .foregroundColor(.red)
+                }
+                if let joinError = wifi.joinError {
+                    Text("Wi-Fi: \(joinError)")
+                        .font(.caption2)
+                        .foregroundColor(.red)
+                }
+
+                Divider()
+
+                HStack {
+                    if ble.isPaired {
+                        Button("Unpair") { ble.unpair() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
+                    Spacer()
+                    Button("Quit") { NSApplication.shared.terminate(nil) }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+            }
+            .padding(12)
+            .frame(width: 290)
+        } label: {
+            Image(systemName: iconName)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    @MainActor
+    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner) {
+        ble.onHotspotConfirmedOn = {
+            if wifi.autoConnectEnabled {
+                wifi.joinHotspot()
+            }
+        }
+        ble.onApCredsReceived = { ssid, password in
+            let changed = wifi.applySyncedCredentials(ssid: ssid, password: password)
+            if wifi.joinStatus == "Refreshing password from phone..." {
+                wifi.retryJoinAfterCredsSync(updated: changed)
+            }
+            return changed
+        }
+        ble.onApCredsSyncFailed = { err in
+            if wifi.joinStatus == "Refreshing password from phone..." {
+                wifi.joinStatus = nil
+                wifi.joinError = "Could not refresh password from phone (\(err))"
+            } else if !wifi.hasSavedCredentials {
+                wifi.joinError = "Auto-sync failed (\(err)) — enter Wi-Fi details manually"
+                wifi.showCredentialEditor = true
+            }
+        }
+        wifi.onAuthFailureNeedsSync = {
+            ble.requestApCreds()
+        }
+    }
+
+    private var displayedHotspotLabel: String {
+        if wifi.isJoining {
+            return "Connecting..."
+        }
+        if wifi.joinStatus == "Connected" && ble.hotspotLabel.hasPrefix("ON") {
+            return "Connected"
+        }
+        return ble.hotspotLabel
+    }
+
+    private var iconName: String {
+        if !ble.isConnected { return "antenna.radiowaves.left.and.right.slash" }
+        if wifi.joinStatus == "Connected" { return "wifi" }
+        if ble.hotspotLabel.hasPrefix("ON") { return "personalhotspot" }
+        return "personalhotspot.circle"
+    }
+}
+
+private struct LabeledRow: View {
+    let label: String
+    let value: String
+
+    init(_ label: String, _ value: String) {
+        self.label = label
+        self.value = value
+    }
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Text("\(label):")
+                .fontWeight(.semibold)
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}

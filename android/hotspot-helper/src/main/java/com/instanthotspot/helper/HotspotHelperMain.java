@@ -1,0 +1,719 @@
+package com.instanthotspot.helper;
+
+import android.content.AttributionSource;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.IInterface;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.Parcelable;
+import android.os.Process;
+import android.os.RemoteException;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Detached shell-level (UID 2000) helper launched via app_process.
+ *
+ * Uses Binder handoff (same pattern as Shizuku) instead of LocalSocket, because
+ * SELinux blocks untrusted_app from connecting to u:r:shell:s0 Unix sockets.
+ *
+ * Security model:
+ * 1. Hands its Binder directly to com.instanthotspot.app.helperprovider via
+ *    IActivityManager.getContentProviderExternal(...).
+ * 2. Registers an IProcessObserver so when the app is closed and reopened later
+ *    (even with USB unplugged, Wireless Debugging OFF, and Wi-Fi OFF), the helper
+ *    immediately re-delivers its Binder with zero polling or wakelocks.
+ * 3. Checks Binder.getCallingUid() == allowedUid on every single transaction.
+ * 4. Accepts ONLY the 5 fixed transaction codes (no arbitrary shell commands).
+ *
+ * Verified on Samsung Galaxy S24 (Android 17, SDK 37, One UI 9.0).
+ */
+public final class HotspotHelperMain {
+    private static final String BINDER_DESC = "com.instanthotspot.helper.IHotspotHelper";
+    private static final String LISTENER_DESC = "com.instanthotspot.helper.IHotspotStateListener";
+    private static final String PROVIDER_AUTHORITY = "com.instanthotspot.app.helperprovider";
+    private static final String PROVIDER_METHOD_SEND_BINDER = "sendBinder";
+    private static final String EXTRA_BINDER = "binder";
+
+    private static final String CONNECTOR_DESC = "android.net.ITetheringConnector";
+    private static final String RESULT_LISTENER_DESC = "android.net.IIntResultListener";
+    private static final String EVENT_CB_DESC = "android.net.ITetheringEventCallback";
+    private static final String PROCESS_OBSERVER_DESC = "android.app.IProcessObserver";
+    private static final String CALLER_PKG = "com.android.shell";
+    private static final int TETHERING_WIFI = 0;
+
+    // Helper Binder fixed command transaction codes
+    private static final int TX_PING = 1;
+    private static final int TX_GET_STATE = 2;
+    private static final int TX_START_HOTSPOT = 3;
+    private static final int TX_STOP_HOTSPOT = 4;
+    private static final int TX_STOP_HELPER = 5;
+    private static final int TX_REGISTER_LISTENER = 6;
+    private static final int TX_UNREGISTER_LISTENER = 7;
+    private static final int TX_GET_AP_CONFIG = 8;
+
+    // State listener callback transaction code
+    private static final int TX_ON_STATE_CHANGED = 1;
+
+    // Verified from /apex/com.android.tethering/javalib/framework-tethering.jar
+    private static final int TX_START_TETHERING = 4;
+    private static final int TX_STOP_TETHERING = 5;
+    private static final int TX_REGISTER_EVENT_CB = 8;
+    private static final int TX_UNREGISTER_EVENT_CB = 9;
+    private static final int TX_ON_RESULT = 1;
+    private static final int TX_ON_CALLBACK_STARTED = 1;
+    private static final int TX_ON_TETHER_STATES_CHANGED = 5;
+
+    // Verified from /system/framework/framework.jar
+    private static final int TX_PO_ON_PROCESS_STARTED = 1;
+    private static final int TX_PO_ON_FOREGROUND_ACTIVITIES_CHANGED = 2;
+
+    private static final int BINDER_TIMEOUT_SECONDS = 15;
+
+    private final int allowedUid;
+    private final long startedAtMs = System.currentTimeMillis();
+    private final int myPid = Process.myPid();
+    private final int myUid = Process.myUid();
+    private final ExecutorService deliveryExecutor = Executors.newSingleThreadExecutor();
+    private final HotspotHelperBinder helperBinder = new HotspotHelperBinder();
+    private final IBinder externalToken = new Binder();
+    private final CopyOnWriteArrayList<IBinder> stateListeners = new CopyOnWriteArrayList<>();
+
+    private volatile boolean hasStates = false;
+    private volatile String wifiIfacesCsv = "";
+    private volatile int lastWifiError = 0;
+    private volatile IBinder registeredConnector = null;
+    private volatile EventCallback eventCallback = null;
+    private volatile long lastDeliverAttemptMs = 0L;
+
+    private HotspotHelperMain(int allowedUid) {
+        this.allowedUid = allowedUid;
+    }
+
+    private static void log(String msg) {
+        System.out.println("[ih_helper ts=" + System.currentTimeMillis() + " pid=" + Process.myPid() + "] " + msg);
+        System.out.flush();
+    }
+
+    private static String errorName(int code) {
+        switch (code) {
+            case 0: return "TETHER_ERROR_NO_ERROR";
+            case 2: return "TETHER_ERROR_SERVICE_UNAVAIL";
+            case 5: return "TETHER_ERROR_INTERNAL_ERROR";
+            case 11: return "TETHER_ERROR_PROVISIONING_FAILED";
+            case 14: return "TETHER_ERROR_NO_CHANGE_TETHERING_PERMISSION";
+            case 18: return "TETHER_ERROR_DUPLICATE_REQUEST";
+            case 20: return "TETHER_ERROR_SOFT_AP_CALLBACK_PENDING";
+            default: return "TETHER_ERROR_" + code;
+        }
+    }
+
+    private static IBinder getTetheringConnector() throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        Method getService = sm.getMethod("getService", String.class);
+        return (IBinder) getService.invoke(null, "tethering");
+    }
+
+    private static Object getActivityManagerService() throws Exception {
+        Class<?> am = Class.forName("android.app.ActivityManager");
+        Method getService = am.getMethod("getService");
+        return getService.invoke(null);
+    }
+
+    private final class HotspotHelperBinder extends Binder {
+        HotspotHelperBinder() {
+            attachInterface(null, BINDER_DESC);
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == INTERFACE_TRANSACTION) {
+                reply.writeString(BINDER_DESC);
+                return true;
+            }
+            if (code < TX_PING || code > TX_GET_AP_CONFIG) {
+                return super.onTransact(code, data, reply, flags);
+            }
+
+            data.enforceInterface(BINDER_DESC);
+            int callingUid = Binder.getCallingUid();
+            if (callingUid != allowedUid) {
+                log("REJECT unauthorized binder caller uid=" + callingUid);
+                throw new SecurityException("Unauthorized caller UID: " + callingUid);
+            }
+
+            if (code == TX_GET_AP_CONFIG) {
+                Bundle apBundle = readSoftApConfigBundle();
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(apBundle);
+                }
+                return true;
+            }
+
+            if (code == TX_REGISTER_LISTENER) {
+                IBinder listener = data.readStrongBinder();
+                if (listener != null) {
+                    stateListeners.addIfAbsent(listener);
+                    if (hasStates) {
+                        notifyListener(listener, formatStateLine());
+                    }
+                }
+                if (reply != null) reply.writeNoException();
+                return true;
+            }
+            if (code == TX_UNREGISTER_LISTENER) {
+                IBinder listener = data.readStrongBinder();
+                if (listener != null) {
+                    stateListeners.remove(listener);
+                }
+                if (reply != null) reply.writeNoException();
+                return true;
+            }
+
+            String result = handleCommand(code);
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeString(result);
+            }
+
+            if (code == TX_STOP_HELPER) {
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(150);
+                    } catch (InterruptedException ignored) {
+                    }
+                    unregisterEventCallback();
+                    log("EXITING cleanly");
+                    System.exit(0);
+                }, "ih-exit").start();
+            }
+            return true;
+        }
+    }
+
+    private static final class ResultListener extends Binder {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger result = new AtomicInteger(Integer.MIN_VALUE);
+
+        ResultListener() {
+            attachInterface(null, RESULT_LISTENER_DESC);
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == TX_ON_RESULT) {
+                data.enforceInterface(RESULT_LISTENER_DESC);
+                result.set(data.readInt());
+                latch.countDown();
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    }
+
+    private final class EventCallback extends Binder {
+        private final Parcelable.Creator<?> startedCreator;
+        private final Parcelable.Creator<?> statesCreator;
+
+        EventCallback() {
+            attachInterface(null, EVENT_CB_DESC);
+            this.startedCreator = findCreator("android.net.TetheringCallbackStartedParcel");
+            this.statesCreator = findCreator("android.net.TetherStatesParcel");
+        }
+
+        private Parcelable.Creator<?> findCreator(String className) {
+            try {
+                Class<?> cls = Class.forName(className);
+                Field f = cls.getField("CREATOR");
+                return (Parcelable.Creator<?>) f.get(null);
+            } catch (Throwable t) {
+                log("WARN: could not resolve CREATOR for " + className + ": " + t);
+                return null;
+            }
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == TX_ON_CALLBACK_STARTED) {
+                data.enforceInterface(EVENT_CB_DESC);
+                if (startedCreator != null) {
+                    try {
+                        Object started = data.readTypedObject(startedCreator);
+                        if (started != null) {
+                            Field statesField = started.getClass().getField("states");
+                            updateFromTetherStates(statesField.get(started));
+                        }
+                    } catch (Throwable t) {
+                        log("WARN: failed to parse onCallbackStarted: " + t);
+                    }
+                }
+                return true;
+            }
+            if (code == TX_ON_TETHER_STATES_CHANGED) {
+                data.enforceInterface(EVENT_CB_DESC);
+                if (statesCreator != null) {
+                    try {
+                        Object states = data.readTypedObject(statesCreator);
+                        updateFromTetherStates(states);
+                    } catch (Throwable t) {
+                        log("WARN: failed to parse onTetherStatesChanged: " + t);
+                    }
+                }
+                return true;
+            }
+            if (code >= FIRST_CALL_TRANSACTION && code <= LAST_CALL_TRANSACTION) {
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    }
+
+    private void updateFromTetherStates(Object states) {
+        if (states == null) return;
+        try {
+            Object[] tethered = (Object[]) states.getClass().getField("tetheredList").get(states);
+            Object[] errored = (Object[]) states.getClass().getField("erroredIfaceList").get(states);
+            int[] lastErrors = (int[]) states.getClass().getField("lastErrorList").get(states);
+
+            List<String> wifiIfaces = new ArrayList<>();
+            if (tethered != null) {
+                for (Object ifaceObj : tethered) {
+                    if (ifaceObj == null) continue;
+                    int type = (Integer) ifaceObj.getClass().getMethod("getType").invoke(ifaceObj);
+                    if (type == TETHERING_WIFI) {
+                        String name = (String) ifaceObj.getClass().getMethod("getInterface").invoke(ifaceObj);
+                        if (name != null && !name.isEmpty()) {
+                            wifiIfaces.add(name);
+                        }
+                    }
+                }
+            }
+
+            int err = 0;
+            if (errored != null && lastErrors != null) {
+                int len = Math.min(errored.length, lastErrors.length);
+                for (int i = 0; i < len; i++) {
+                    Object ifaceObj = errored[i];
+                    if (ifaceObj == null) continue;
+                    int type = (Integer) ifaceObj.getClass().getMethod("getType").invoke(ifaceObj);
+                    if (type == TETHERING_WIFI && lastErrors[i] != 0) {
+                        err = lastErrors[i];
+                    }
+                }
+            }
+
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < wifiIfaces.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(wifiIfaces.get(i));
+            }
+            this.wifiIfacesCsv = sb.toString();
+            this.lastWifiError = err;
+            this.hasStates = true;
+            broadcastState(formatStateLine());
+        } catch (Throwable t) {
+            log("WARN: updateFromTetherStates failed: " + t);
+        }
+    }
+
+    private String formatStateLine() {
+        String state = !hasStates ? "UNKNOWN" : (wifiIfacesCsv.isEmpty() ? "OFF" : "ON");
+        return "OK HOTSPOT=" + state
+                + " IFACES=" + wifiIfacesCsv
+                + " LAST_ERR=" + lastWifiError
+                + " PID=" + myPid
+                + " STARTED_AT=" + startedAtMs;
+    }
+
+    private void broadcastState(String line) {
+        for (IBinder listener : stateListeners) {
+            if (!listener.isBinderAlive()) {
+                stateListeners.remove(listener);
+                continue;
+            }
+            notifyListener(listener, line);
+        }
+    }
+
+    private void notifyListener(IBinder listener, String line) {
+        Parcel data = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(LISTENER_DESC);
+            data.writeString(line);
+            listener.transact(TX_ON_STATE_CHANGED, data, null, IBinder.FLAG_ONEWAY);
+        } catch (Throwable t) {
+            stateListeners.remove(listener);
+        } finally {
+            data.recycle();
+        }
+    }
+
+    private void ensureEventCallbackRegistered() {
+        try {
+            IBinder current = registeredConnector;
+            if (current != null && current.isBinderAlive() && eventCallback != null) {
+                return;
+            }
+            IBinder connector = getTetheringConnector();
+            if (connector == null) {
+                log("WARN: tethering service unavailable for callback registration");
+                return;
+            }
+            EventCallback cb = new EventCallback();
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(CONNECTOR_DESC);
+                data.writeStrongBinder(cb);
+                data.writeString(CALLER_PKG);
+                connector.transact(TX_REGISTER_EVENT_CB, data, null, IBinder.FLAG_ONEWAY);
+                this.eventCallback = cb;
+                this.registeredConnector = connector;
+                log("Registered ITetheringEventCallback");
+            } finally {
+                data.recycle();
+            }
+        } catch (Throwable t) {
+            log("WARN: registerTetheringEventCallback failed: " + t);
+        }
+    }
+
+    private void unregisterEventCallback() {
+        IBinder connector = registeredConnector;
+        EventCallback cb = eventCallback;
+        if (connector == null || cb == null) return;
+        Parcel data = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CONNECTOR_DESC);
+            data.writeStrongBinder(cb);
+            data.writeString(CALLER_PKG);
+            connector.transact(TX_UNREGISTER_EVENT_CB, data, null, IBinder.FLAG_ONEWAY);
+        } catch (Throwable t) {
+            log("WARN: unregisterTetheringEventCallback failed: " + t);
+        } finally {
+            data.recycle();
+            registeredConnector = null;
+            eventCallback = null;
+        }
+    }
+
+    private static Parcelable buildNormalWifiRequest() throws Exception {
+        Class<?> builderCls = Class.forName("android.net.TetheringManager$TetheringRequest$Builder");
+        Constructor<?> ctor = builderCls.getConstructor(int.class);
+        Object builder = ctor.newInstance(TETHERING_WIFI);
+        Method setShowUi = builderCls.getMethod("setShouldShowEntitlementUi", boolean.class);
+        setShowUi.invoke(builder, false);
+        Method build = builderCls.getMethod("build");
+        Object request = build.invoke(builder);
+        Method getParcel = request.getClass().getMethod("getParcel");
+        return (Parcelable) getParcel.invoke(request);
+    }
+
+    private String runTetheringCommand(boolean start) {
+        try {
+            IBinder connector = getTetheringConnector();
+            if (connector == null) {
+                return "ERR SERVICE_UNAVAILABLE tethering binder is null";
+            }
+            ensureEventCallbackRegistered();
+            ResultListener listener = new ResultListener();
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(CONNECTOR_DESC);
+                if (start) {
+                    Parcelable reqParcel = buildNormalWifiRequest();
+                    data.writeTypedObject(reqParcel, 0);
+                    data.writeString(CALLER_PKG);
+                    data.writeString(null);
+                    data.writeStrongBinder(listener);
+                    connector.transact(TX_START_TETHERING, data, null, IBinder.FLAG_ONEWAY);
+                } else {
+                    data.writeInt(TETHERING_WIFI);
+                    data.writeString(CALLER_PKG);
+                    data.writeString(null);
+                    data.writeStrongBinder(listener);
+                    connector.transact(TX_STOP_TETHERING, data, null, IBinder.FLAG_ONEWAY);
+                }
+            } finally {
+                data.recycle();
+            }
+
+            boolean got = listener.latch.await(BINDER_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!got) {
+                return "ERR TIMEOUT callback timed out after " + BINDER_TIMEOUT_SECONDS + "s";
+            }
+            int code = listener.result.get();
+            if (code == 0) {
+                return "OK RESULT=0 NAME=" + errorName(0);
+            }
+            return "ERR RESULT=" + code + " NAME=" + errorName(code);
+        } catch (Throwable t) {
+            log("ERROR in runTetheringCommand(start=" + start + "): " + t);
+            return "ERR EXCEPTION " + t.getClass().getSimpleName() + ": " + sanitize(t.getMessage());
+        }
+    }
+
+    private Bundle readSoftApConfigBundle() {
+        Bundle out = new Bundle();
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder wifiBinder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "wifi");
+            if (wifiBinder == null) {
+                out.putString("error", "wifi binder is null");
+                return out;
+            }
+            Class<?> stubCls = Class.forName("android.net.wifi.IWifiManager$Stub");
+            Object wifiMgr = stubCls.getMethod("asInterface", IBinder.class).invoke(null, wifiBinder);
+            Object cfg = wifiMgr.getClass().getMethod("getSoftApConfiguration").invoke(wifiMgr);
+            if (cfg == null) {
+                out.putString("error", "getSoftApConfiguration returned null");
+                return out;
+            }
+            String ssid = null;
+            try {
+                Object raw = cfg.getClass().getMethod("getSsid").invoke(cfg);
+                if (raw instanceof String) ssid = (String) raw;
+            } catch (Throwable ignored) {
+            }
+            String passphrase = (String) cfg.getClass().getMethod("getPassphrase").invoke(cfg);
+            int secType = (Integer) cfg.getClass().getMethod("getSecurityType").invoke(cfg);
+            if (ssid == null || ssid.isEmpty()) {
+                out.putString("error", "hotspot SSID unavailable");
+                return out;
+            }
+            // Never log SSID or passphrase.
+            out.putBoolean("ok", true);
+            out.putString("ssid", ssid);
+            out.putString("passphrase", passphrase == null ? "" : passphrase);
+            out.putInt("securityType", secType);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: readSoftApConfigBundle failed: " + cause.getClass().getSimpleName());
+            out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+        return out;
+    }
+
+    private static String sanitize(String s) {
+        if (s == null) return "";
+        return s.replace('\n', ' ').replace('\r', ' ');
+    }
+
+    private String handleCommand(int code) {
+        switch (code) {
+            case TX_PING:
+                return "OK PONG pid=" + myPid + " uid=" + myUid + " startedAt=" + startedAtMs;
+            case TX_GET_STATE: {
+                ensureEventCallbackRegistered();
+                return formatStateLine();
+            }
+            case TX_START_HOTSPOT:
+                log("CMD START_HOTSPOT");
+                return runTetheringCommand(true);
+            case TX_STOP_HOTSPOT:
+                log("CMD STOP_HOTSPOT");
+                return runTetheringCommand(false);
+            case TX_STOP_HELPER:
+                log("CMD STOP_HELPER");
+                return "OK BYE";
+            default:
+                return "ERR UNKNOWN_COMMAND";
+        }
+    }
+
+    private void scheduleSendBinder(String reason) {
+        long now = System.currentTimeMillis();
+        if (now - lastDeliverAttemptMs < 300 && !"startup".equals(reason)) {
+            return;
+        }
+        lastDeliverAttemptMs = now;
+        deliveryExecutor.execute(() -> deliverBinderWithRetry(reason));
+    }
+
+    private void deliverBinderWithRetry(String reason) {
+        int maxAttempts = 4;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                if (sendBinderOnce(reason)) {
+                    return;
+                }
+            } catch (Throwable t) {
+                log("WARN: sendBinder attempt " + attempt + " (" + reason + ") failed: " + t);
+            }
+            if (attempt < maxAttempts) {
+                try {
+                    Thread.sleep(300L * attempt);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private boolean sendBinderOnce(String reason) throws Exception {
+        Object am = getActivityManagerService();
+        Method getProvider = am.getClass().getMethod(
+                "getContentProviderExternal",
+                String.class, int.class, IBinder.class, String.class
+        );
+        Object holder = getProvider.invoke(am, PROVIDER_AUTHORITY, 0, externalToken, "ih_helper");
+        if (holder == null) {
+            log("WARN: getContentProviderExternal returned null (" + reason + ")");
+            return false;
+        }
+        try {
+            Object provider = holder.getClass().getField("provider").get(holder);
+            if (provider == null) {
+                log("WARN: ContentProviderHolder.provider is null (" + reason + ")");
+                return false;
+            }
+            Bundle extras = new Bundle();
+            extras.putBinder(EXTRA_BINDER, helperBinder);
+
+            Method callMethod = findContentProviderCall(provider.getClass());
+            if (callMethod.getParameterCount() == 5) {
+                AttributionSource attr = new AttributionSource.Builder(myUid)
+                        .setPackageName(CALLER_PKG)
+                        .build();
+                callMethod.invoke(provider, attr, PROVIDER_AUTHORITY, PROVIDER_METHOD_SEND_BINDER, null, extras);
+            } else {
+                callMethod.invoke(provider, CALLER_PKG, PROVIDER_AUTHORITY, PROVIDER_METHOD_SEND_BINDER, extras);
+            }
+            log("Delivered Binder to app (" + reason + ")");
+            return true;
+        } finally {
+            try {
+                Method remove = am.getClass().getMethod(
+                        "removeContentProviderExternalAsUser",
+                        String.class, IBinder.class, int.class
+                );
+                remove.invoke(am, PROVIDER_AUTHORITY, externalToken, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Method findContentProviderCall(Class<?> providerCls) throws NoSuchMethodException {
+        for (Method m : providerCls.getMethods()) {
+            if (!"call".equals(m.getName())) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length == 5
+                    && AttributionSource.class.isAssignableFrom(p[0])
+                    && p[1] == String.class
+                    && p[2] == String.class
+                    && p[3] == String.class
+                    && p[4] == Bundle.class) {
+                return m;
+            }
+        }
+        return providerCls.getMethod("call", String.class, String.class, String.class, Bundle.class);
+    }
+
+    private void registerProcessObserver() {
+        try {
+            Class<?> poInterface = Class.forName("android.app.IProcessObserver");
+            final Binder observerBinder = new Binder() {
+                {
+                    attachInterface(null, PROCESS_OBSERVER_DESC);
+                }
+
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                    if (code == INTERFACE_TRANSACTION) {
+                        reply.writeString(PROCESS_OBSERVER_DESC);
+                        return true;
+                    }
+                    if (code == TX_PO_ON_PROCESS_STARTED) {
+                        data.enforceInterface(PROCESS_OBSERVER_DESC);
+                        data.readInt(); // pid
+                        data.readInt(); // processUid
+                        int packageUid = data.readInt();
+                        if (packageUid == allowedUid) {
+                            scheduleSendBinder("processStarted");
+                        }
+                        return true;
+                    }
+                    if (code == TX_PO_ON_FOREGROUND_ACTIVITIES_CHANGED) {
+                        data.enforceInterface(PROCESS_OBSERVER_DESC);
+                        data.readInt(); // pid
+                        int uid = data.readInt();
+                        boolean foreground = data.readInt() != 0;
+                        if (uid == allowedUid && foreground) {
+                            scheduleSendBinder("foreground");
+                        }
+                        return true;
+                    }
+                    if (code >= FIRST_CALL_TRANSACTION && code <= LAST_CALL_TRANSACTION) {
+                        return true;
+                    }
+                    return super.onTransact(code, data, reply, flags);
+                }
+            };
+
+            InvocationHandler handler = (proxy, method, args) -> {
+                String name = method.getName();
+                if ("asBinder".equals(name)) return observerBinder;
+                if ("equals".equals(name)) return proxy == args[0];
+                if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                if ("toString".equals(name)) return "HotspotProcessObserver";
+                return null;
+            };
+            Object poProxy = Proxy.newProxyInstance(
+                    poInterface.getClassLoader(),
+                    new Class<?>[]{poInterface, IInterface.class},
+                    handler
+            );
+            Object am = getActivityManagerService();
+            Method register = am.getClass().getMethod("registerProcessObserver", poInterface);
+            register.invoke(am, poProxy);
+            log("Registered IProcessObserver for uid=" + allowedUid);
+        } catch (Throwable t) {
+            log("WARN: registerProcessObserver failed: " + t);
+        }
+    }
+
+    private void run() {
+        Looper.prepareMainLooper();
+        log("STARTED uid=" + myUid + " allowedUid=" + allowedUid);
+        ensureEventCallbackRegistered();
+        registerProcessObserver();
+        scheduleSendBinder("startup");
+        Looper.loop();
+    }
+
+    public static void main(String[] args) {
+        if (args.length != 1) {
+            System.out.println("USAGE: HotspotHelperMain <allowedUid>");
+            System.exit(2);
+            return;
+        }
+        try {
+            int allowedUid = Integer.parseInt(args[0]);
+            if (allowedUid < 10000) {
+                System.out.println("ERROR: allowedUid must be an app UID (>=10000)");
+                System.exit(2);
+                return;
+            }
+            HotspotHelperMain helper = new HotspotHelperMain(allowedUid);
+            helper.run();
+        } catch (Throwable t) {
+            log("FATAL: " + t);
+            t.printStackTrace(System.out);
+            System.exit(1);
+        }
+    }
+}

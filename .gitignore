@@ -1,0 +1,20 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+*.keystore
+*.jks
+android/app/src/main/assets/ih_helper.jar
+
+# macOS / Swift
+.DS_Store
+mac/build/
+*.xcodeproj/xcuserdata/
+
+# Local logs / scratch
+logs/
+*.log
