@@ -99,6 +99,8 @@ public final class HotspotHelperMain {
     private volatile IBinder registeredConnector = null;
     private volatile EventCallback eventCallback = null;
     private volatile long lastDeliverAttemptMs = 0L;
+    private volatile boolean restoreScanAlwaysAvailable = false;
+    private volatile boolean hotspotObservedOnAfterStart = false;
 
     private HotspotHelperMain(int allowedUid) {
         this.allowedUid = allowedUid;
@@ -325,6 +327,13 @@ public final class HotspotHelperMain {
             this.wifiIfacesCsv = sb.toString();
             this.lastWifiError = err;
             this.hasStates = true;
+            if (restoreScanAlwaysAvailable) {
+                if (!wifiIfaces.isEmpty()) {
+                    hotspotObservedOnAfterStart = true;
+                } else if (hotspotObservedOnAfterStart) {
+                    restoreScanAlwaysAvailableIfNeeded("tetherOff");
+                }
+            }
             broadcastState(formatStateLine());
         } catch (Throwable t) {
             log("WARN: updateFromTetherStates failed: " + t);
@@ -411,12 +420,97 @@ public final class HotspotHelperMain {
         }
     }
 
-    private static Parcelable buildNormalWifiRequest() throws Exception {
+    private static Object getWifiManagerService() throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        IBinder wifiBinder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "wifi");
+        if (wifiBinder == null) {
+            throw new IllegalStateException("wifi binder is null");
+        }
+        Class<?> stubCls = Class.forName("android.net.wifi.IWifiManager$Stub");
+        return stubCls.getMethod("asInterface", IBinder.class).invoke(null, wifiBinder);
+    }
+
+    private static Object readSavedSoftApConfiguration() throws Exception {
+        Object wifiMgr = getWifiManagerService();
+        Object cfg = wifiMgr.getClass().getMethod("getSoftApConfiguration").invoke(wifiMgr);
+        if (cfg == null) {
+            throw new IllegalStateException("getSoftApConfiguration returned null");
+        }
+        return cfg;
+    }
+
+    /**
+     * On S24 / One UI 9, STA + Bridged dual-band AP is unsupported. When Wi-Fi is OFF
+     * but "Wi-Fi scanning" (scan-always-available) is ON, wlan0 stays in ScanOnlyModeState
+     * and SoftApManager silently drops 2.4 GHz (falling back to single-band 5 GHz swlan0).
+     * Match Samsung's hotspot switch by pausing scan-always-available while the dual-band
+     * hotspot is active, and restoring it as soon as the hotspot turns off.
+     */
+    private void pauseScanAlwaysAvailableIfNeeded(Object softApCfg) {
+        try {
+            Object channels = softApCfg.getClass().getMethod("getChannels").invoke(softApCfg);
+            int channelCount = (channels != null)
+                    ? (Integer) channels.getClass().getMethod("size").invoke(channels)
+                    : 0;
+            if (channelCount < 2) {
+                return;
+            }
+            Object wifiMgr = getWifiManagerService();
+            int wifiState = (Integer) wifiMgr.getClass().getMethod("getWifiEnabledState").invoke(wifiMgr);
+            boolean scanAlways = (Boolean) wifiMgr.getClass().getMethod("isScanAlwaysAvailable").invoke(wifiMgr);
+            if (wifiState == 1 /* WIFI_STATE_DISABLED */ && scanAlways) {
+                restoreScanAlwaysAvailable = true;
+                hotspotObservedOnAfterStart = false;
+                wifiMgr.getClass()
+                        .getMethod("setScanAlwaysAvailable", boolean.class, String.class)
+                        .invoke(wifiMgr, false, CALLER_PKG);
+                log("Paused scan-always-available for dual-band hotspot");
+                Thread.sleep(600);
+            }
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: pauseScanAlwaysAvailableIfNeeded failed: " + cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+    }
+
+    private void restoreScanAlwaysAvailableIfNeeded(String reason) {
+        if (!restoreScanAlwaysAvailable) return;
+        restoreScanAlwaysAvailable = false;
+        hotspotObservedOnAfterStart = false;
+        try {
+            Object wifiMgr = getWifiManagerService();
+            wifiMgr.getClass()
+                    .getMethod("setScanAlwaysAvailable", boolean.class, String.class)
+                    .invoke(wifiMgr, true, CALLER_PKG);
+            log("Restored scan-always-available (" + reason + ")");
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: restoreScanAlwaysAvailableIfNeeded failed: " + cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+    }
+
+    private Parcelable buildNormalWifiRequest() throws Exception {
         Class<?> builderCls = Class.forName("android.net.TetheringManager$TetheringRequest$Builder");
         Constructor<?> ctor = builderCls.getConstructor(int.class);
         Object builder = ctor.newInstance(TETHERING_WIFI);
         Method setShowUi = builderCls.getMethod("setShouldShowEntitlementUi", boolean.class);
         setShowUi.invoke(builder, false);
+        try {
+            Object cfg = readSavedSoftApConfiguration();
+            pauseScanAlwaysAvailableIfNeeded(cfg);
+            Class<?> sacCls = Class.forName("android.net.wifi.SoftApConfiguration");
+            Method setSoftApCfg = builderCls.getMethod("setSoftApConfiguration", sacCls);
+            setSoftApCfg.invoke(builder, cfg);
+            // Log non-secret fields only (never SSID or passphrase).
+            Object channels = cfg.getClass().getMethod("getChannels").invoke(cfg);
+            Object hidden = cfg.getClass().getMethod("isHiddenSsid").invoke(cfg);
+            Object secType = cfg.getClass().getMethod("getSecurityType").invoke(cfg);
+            Object macRand = cfg.getClass().getMethod("getMacRandomizationSetting").invoke(cfg);
+            log("Using saved SoftApConfiguration channels=" + channels + " hidden=" + hidden + " secType=" + secType + " macRand=" + macRand);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: could not attach saved SoftApConfiguration: " + cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
         Method build = builderCls.getMethod("build");
         Object request = build.invoke(builder);
         Method getParcel = request.getClass().getMethod("getParcel");
@@ -454,14 +548,21 @@ public final class HotspotHelperMain {
 
             boolean got = listener.latch.await(BINDER_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!got) {
+                if (start) restoreScanAlwaysAvailableIfNeeded("startTimeout");
                 return "ERR TIMEOUT callback timed out after " + BINDER_TIMEOUT_SECONDS + "s";
             }
             int code = listener.result.get();
+            if (!start) {
+                restoreScanAlwaysAvailableIfNeeded("stopCommand");
+            } else if (code != 0) {
+                restoreScanAlwaysAvailableIfNeeded("startErr=" + code);
+            }
             if (code == 0) {
                 return "OK RESULT=0 NAME=" + errorName(0);
             }
             return "ERR RESULT=" + code + " NAME=" + errorName(code);
         } catch (Throwable t) {
+            if (start) restoreScanAlwaysAvailableIfNeeded("startException");
             log("ERROR in runTetheringCommand(start=" + start + "): " + t);
             return "ERR EXCEPTION " + t.getClass().getSimpleName() + ": " + sanitize(t.getMessage());
         }
@@ -470,19 +571,7 @@ public final class HotspotHelperMain {
     private Bundle readSoftApConfigBundle() {
         Bundle out = new Bundle();
         try {
-            Class<?> sm = Class.forName("android.os.ServiceManager");
-            IBinder wifiBinder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "wifi");
-            if (wifiBinder == null) {
-                out.putString("error", "wifi binder is null");
-                return out;
-            }
-            Class<?> stubCls = Class.forName("android.net.wifi.IWifiManager$Stub");
-            Object wifiMgr = stubCls.getMethod("asInterface", IBinder.class).invoke(null, wifiBinder);
-            Object cfg = wifiMgr.getClass().getMethod("getSoftApConfiguration").invoke(wifiMgr);
-            if (cfg == null) {
-                out.putString("error", "getSoftApConfiguration returned null");
-                return out;
-            }
+            Object cfg = readSavedSoftApConfiguration();
             String ssid = null;
             try {
                 Object raw = cfg.getClass().getMethod("getSsid").invoke(cfg);

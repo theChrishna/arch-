@@ -6,18 +6,23 @@ import android.content.Intent
 import com.instanthotspot.ble.BleHotspotService
 
 /**
- * Runs after boot AND first unlock (ACTION_BOOT_COMPLETED).
- * Starts the BLE foreground service (so the process stays alive while waiting for Wi-Fi)
- * and kicks off RebootRecoveryManager.
+ * Restarts the BLE foreground service after boot + first unlock (ACTION_BOOT_COMPLETED)
+ * and after an app update (ACTION_MY_PACKAGE_REPLACED). On boot, also triggers
+ * RebootRecoveryManager to bring the detached hotspot helper back up.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+            return
+        }
         val appCtx = context.applicationContext
         runCatching { BleHotspotService.start(appCtx) }
             .onFailure { err ->
-                android.util.Log.w("IH_BOOT", "Could not start BleHotspotService on boot: ${err.message}")
+                android.util.Log.w("IH_BOOT", "Could not start BleHotspotService on $action: ${err.message}")
             }
-        RebootRecoveryManager.onBootCompleted(appCtx)
+        if (action == Intent.ACTION_BOOT_COMPLETED) {
+            RebootRecoveryManager.onBootCompleted(appCtx)
+        }
     }
 }

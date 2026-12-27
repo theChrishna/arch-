@@ -16,12 +16,15 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -72,6 +75,9 @@ class BleHotspotService : Service() {
     private var bluetoothManager: BluetoothManager? = null
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
+    private var activeAdvertisingSet: AdvertisingSet? = null
+    private var btRestartJob: Job? = null
+    private var receiverRegistered = false
     private var charPair: BluetoothGattCharacteristic? = null
     private var charCommand: BluetoothGattCharacteristic? = null
     private var charResponse: BluetoothGattCharacteristic? = null
@@ -128,6 +134,7 @@ class BleHotspotService : Service() {
             )
         }
         startForegroundSafely()
+        registerBluetoothStateReceiver()
         startNotifyWorker()
         startBleStack()
         observeHelperBinder()
@@ -157,6 +164,8 @@ class BleHotspotService : Service() {
     override fun onDestroy() {
         activeInstance = null
         pairingTimeoutJob?.cancel()
+        btRestartJob?.cancel()
+        unregisterBluetoothStateReceiver()
         stopBleStack()
         notifyWorkerJob?.cancel()
         notifyChannel.close()
@@ -231,7 +240,15 @@ class BleHotspotService : Service() {
             return
         }
         if (!adapter.isEnabled) {
-            BleStateBus.update { it.copy(advertising = false, lastBleError = "Bluetooth is turned off") }
+            stopBleStack()
+            BleStateBus.update {
+                it.copy(
+                    advertising = false,
+                    macConnected = false,
+                    lastBleMessage = "Bluetooth is turned off",
+                    lastBleError = "None",
+                )
+            }
             return
         }
 
@@ -283,17 +300,81 @@ class BleHotspotService : Service() {
         BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
     )
 
+    private fun registerBluetoothStateReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        ContextCompat.registerReceiver(
+            this,
+            bluetoothStateReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        receiverRegistered = true
+    }
+
+    private fun unregisterBluetoothStateReceiver() {
+        if (!receiverRegistered) return
+        runCatching { unregisterReceiver(bluetoothStateReceiver) }
+        receiverRegistered = false
+    }
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            when (state) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    Log.i(TAG, "BT adapter state=$state -> stopping BLE stack")
+                    btRestartJob?.cancel()
+                    stopBleStack()
+                    BleStateBus.update {
+                        it.copy(
+                            advertising = false,
+                            macConnected = false,
+                            lastBleMessage = "Bluetooth is turned off",
+                            lastBleError = "None",
+                        )
+                    }
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    Log.i(TAG, "BT adapter state=ON -> restarting BLE stack")
+                    btRestartJob?.cancel()
+                    btRestartJob = scope.launch {
+                        // Give Android's GATT/advertiser stack a moment after BT turns on.
+                        delay(400)
+                        startBleStack()
+                    }
+                }
+            }
+        }
+    }
+
     private fun startAdvertising(adapter: BluetoothAdapter) {
+        if (!adapter.isEnabled) {
+            BleStateBus.update {
+                it.copy(
+                    advertising = false,
+                    lastBleMessage = "Bluetooth is turned off",
+                )
+            }
+            return
+        }
         val adv = adapter.bluetoothLeAdvertiser ?: run {
-            BleStateBus.update { it.copy(lastBleError = "BLE advertising not supported") }
+            BleStateBus.update {
+                it.copy(
+                    advertising = false,
+                    lastBleError = "BLE advertising not supported",
+                )
+            }
             return
         }
         advertiser = adv
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+        val params = AdvertisingSetParameters.Builder()
+            .setLegacyMode(true)
             .setConnectable(true)
-            .setTimeout(0)
+            .setScannable(true)
+            .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
             .build()
 
         // Keep device name out of the primary 31-byte packet so the 128-bit UUID always fits.
@@ -302,20 +383,40 @@ class BleHotspotService : Service() {
             .addServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))
             .build()
 
-        // Keep a single clean advertise session.
-        runCatching { adv.stopAdvertising(advertiseCallback) }
-        adv.startAdvertising(settings, data, advertiseCallback)
+        // Keep a single clean advertise session; mark true ONLY when Android confirms it started.
+        BleStateBus.update { it.copy(advertising = false, lastBleMessage = "Starting BLE advertising...") }
+        runCatching { adv.stopAdvertisingSet(advertisingSetCallback) }
+        activeAdvertisingSet = null
+        try {
+            adv.startAdvertisingSet(params, data, null, null, null, advertisingSetCallback)
+        } catch (t: Throwable) {
+            Log.w(TAG, "ADV startAdvertisingSet threw: ${t.message}")
+            BleStateBus.update {
+                it.copy(
+                    advertising = false,
+                    lastBleError = "BLE advertise failed: ${t.message}",
+                )
+            }
+        }
     }
 
     private fun stopBleStack() {
-        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+        runCatching { advertiser?.stopAdvertisingSet(advertisingSetCallback) }
+        activeAdvertisingSet = null
         advertiser = null
         runCatching { gattServer?.close() }
         gattServer = null
         connectedDevice = null
+        activeChallenge = null
         pairReassembler.reset()
         cmdReassembler.reset()
         clearPendingNotifications()
+        BleStateBus.update {
+            it.copy(
+                advertising = false,
+                macConnected = false,
+            )
+        }
     }
 
     private fun clearPendingNotifications() {
@@ -433,22 +534,49 @@ class BleHotspotService : Service() {
         enqueueMessage(device, rspChar, payload)
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+    private val advertisingSetCallback = object : AdvertisingSetCallback() {
+        override fun onAdvertisingSetStarted(advertisingSet: AdvertisingSet?, txPower: Int, status: Int) {
+            Log.i(TAG, "ADV set started status=$status txPower=$txPower")
+            if (status == ADVERTISE_SUCCESS && advertisingSet != null) {
+                activeAdvertisingSet = advertisingSet
+                BleStateBus.update {
+                    it.copy(
+                        advertising = true,
+                        lastBleError = "None",
+                        lastBleMessage = "Advertising over BLE",
+                    )
+                }
+            } else {
+                activeAdvertisingSet = null
+                BleStateBus.update {
+                    it.copy(
+                        advertising = false,
+                        lastBleError = "BLE advertise failed (status=$status)",
+                        lastBleMessage = "Not advertising",
+                    )
+                }
+            }
+        }
+
+        override fun onAdvertisingEnabled(advertisingSet: AdvertisingSet?, enable: Boolean, status: Int) {
+            Log.i(TAG, "ADV enabled=$enable status=$status")
             BleStateBus.update {
                 it.copy(
-                    advertising = true,
-                    lastBleError = "None",
-                    lastBleMessage = "Advertising over BLE",
+                    advertising = enable && status == ADVERTISE_SUCCESS,
+                    lastBleMessage = if (enable && status == ADVERTISE_SUCCESS) "Advertising over BLE" else "Not advertising",
                 )
             }
         }
 
-        override fun onStartFailure(errorCode: Int) {
+        override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
+            Log.i(TAG, "ADV set stopped")
+            if (activeAdvertisingSet == advertisingSet) {
+                activeAdvertisingSet = null
+            }
             BleStateBus.update {
                 it.copy(
                     advertising = false,
-                    lastBleError = "BLE advertise failed (code=$errorCode)",
+                    lastBleMessage = if (bluetoothManager?.adapter?.isEnabled == true) "Not advertising" else "Bluetooth is turned off",
                 )
             }
         }
@@ -484,8 +612,14 @@ class BleHotspotService : Service() {
                     // Restart advertising so the Mac can always reconnect cleanly.
                     val adapter = bluetoothManager?.adapter
                     if (adapter != null && adapter.isEnabled && hasBlePermissions()) {
-                        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
                         startAdvertising(adapter)
+                    } else {
+                        BleStateBus.update {
+                            it.copy(
+                                advertising = false,
+                                lastBleMessage = "Bluetooth is turned off",
+                            )
+                        }
                     }
                 }
             }

@@ -4,6 +4,7 @@ import SwiftUI
 struct InstantHotspotApp: App {
     @StateObject private var ble: BleManager
     @StateObject private var wifi: WifiJoiner
+    @StateObject private var loginItem = LaunchAtLogin()
 
     init() {
         let bleManager = BleManager()
@@ -181,6 +182,21 @@ struct InstantHotspotApp: App {
 
                 Divider()
 
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Start at login", isOn: Binding(
+                        get: { loginItem.isEnabled },
+                        set: { loginItem.setEnabled($0) }
+                    ))
+                    .font(.caption)
+                    if let note = loginItem.statusNote {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Divider()
+
                 HStack {
                     if ble.isPaired {
                         Button("Unpair") { ble.unpair() }
@@ -195,6 +211,7 @@ struct InstantHotspotApp: App {
             }
             .padding(12)
             .frame(width: 290)
+            .onAppear { loginItem.refresh() }
         } label: {
             Image(systemName: iconName)
         }

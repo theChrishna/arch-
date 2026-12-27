@@ -45,6 +45,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.instanthotspot.ble.BleHotspotService
 import com.instanthotspot.ble.BleStateBus
 import com.instanthotspot.protocol.HotspotTransition
@@ -82,6 +85,18 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     var connectPort by remember { mutableStateOf("") }
     var showRepairFields by remember { mutableStateOf(false) }
     var macCodeInput by remember { mutableStateOf("") }
+    var bgHealth by remember { mutableStateOf(BackgroundReliability.readHealth(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                bgHealth = BackgroundReliability.readHealth(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val requiredPermissions = remember {
         buildList {
@@ -179,6 +194,95 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                 StepRow(done = state.helperRunning, label = "Helper running")
                 StepRow(done = state.autoStartGranted, label = "Auto-start permission (WRITE_SECURE_SETTINGS)")
                 StepRow(done = bleState.advertising, label = "BLE active for Mac")
+                StepRow(done = bgHealth.ignoringBatteryOptimizations, label = "Battery optimisation ignored")
+                if (bgHealth.isSamsung) {
+                    StepRow(
+                        done = !bgHealth.backgroundRestricted && bgHealth.samsungNeverSleepingConfirmed,
+                        label = "Samsung: Unrestricted & Never sleeping apps",
+                    )
+                }
+            }
+        }
+
+        // Warning if any background reliability setting is missing (shown even when Ready)
+        if (!bgHealth.allGood) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Keep working when closed or swiped away",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    if (!bgHealth.ignoringBatteryOptimizations) {
+                        Text(
+                            text = "• Battery optimisation is still ON. Android may kill the BLE service after you swipe the app away.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Button(
+                            onClick = { BackgroundReliability.requestIgnoreBatteryOptimizations(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Allow Ignore Battery Optimisation")
+                        }
+                    }
+                    if (bgHealth.backgroundRestricted) {
+                        Text(
+                            text = "• Background usage is set to Restricted. Change Battery to Unrestricted in App info.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                    if (bgHealth.isSamsung) {
+                        Text(
+                            text = "On Samsung:\n1. Tap Open App Battery Settings → Battery → Unrestricted.\n2. Open Device Care → Battery → Background usage limits → Never sleeping apps → add Instant Hotspot.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { BackgroundReliability.openAppBatterySettings(context) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("App Battery")
+                            }
+                            OutlinedButton(
+                                onClick = { BackgroundReliability.openSamsungDeviceCare(context) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Device Care")
+                            }
+                        }
+                        if (!bgHealth.samsungNeverSleepingConfirmed) {
+                            Text(
+                                text = "Android doesn't let apps read Samsung's Never sleeping list automatically. Confirm once you've added it:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Button(
+                                onClick = {
+                                    BackgroundReliability.setNeverSleepingConfirmed(context, true)
+                                    bgHealth = BackgroundReliability.readHealth(context)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("I added it to Never sleeping apps")
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -292,7 +396,13 @@ private fun InstantHotspotScreen(controller: HotspotController) {
             ) {
                 StatusRow(
                     "Service",
-                    if (bleState.advertising) "Advertising" else if (bleState.serviceRunning) "Starting..." else "Stopped",
+                    when {
+                        bleState.advertising -> "Advertising"
+                        bleState.macConnected -> "Connected (not advertising)"
+                        !bleState.serviceRunning -> "Stopped"
+                        bleState.lastBleMessage == "Bluetooth is turned off" -> "Bluetooth off"
+                        else -> "Not advertising"
+                    },
                 )
                 StatusRow("Mac connected", if (bleState.macConnected) "Yes" else "No")
                 StatusRow("Mac paired", if (bleState.paired) "Yes" else "No")

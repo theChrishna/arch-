@@ -333,7 +333,22 @@ final class BleManager: NSObject, ObservableObject {
     }
 
     private func startScanning() {
-        guard central.state == .poweredOn else { return }
+        guard central.state == .poweredOn else {
+            trace("SCAN skipped (central state=\(central.state.rawValue))")
+            return
+        }
+        // Check if the phone is already connected at system level so scanning doesn't miss it.
+        let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [serviceCBUUID])
+        trace("SCAN start (retrieveConnected count=\(alreadyConnected.count))")
+        if let existing = alreadyConnected.first {
+            trace("SCAN found already-connected peripheral \(existing.identifier) state=\(existing.state.rawValue) -> connecting")
+            self.peripheral = existing
+            existing.delegate = self
+            connectionStatus = "Connecting..."
+            central.stopScan()
+            central.connect(existing, options: nil)
+            return
+        }
         connectionStatus = "Scanning for phone..."
         central.scanForPeripherals(
             withServices: [serviceCBUUID],
@@ -767,13 +782,21 @@ final class BleManager: NSObject, ObservableObject {
 
 extension BleManager: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
         Task { @MainActor in
-            switch central.state {
+            self.trace("BLE central state=\(state.rawValue)")
+            switch state {
             case .poweredOn:
                 self.startScanning()
             case .poweredOff:
                 self.connectionStatus = "Bluetooth Off"
                 self.isConnected = false
+                self.pairChar = nil
+                self.cmdChar = nil
+                self.rspChar = nil
+                self.peripheral = nil
+                self.clearCommandState()
+                self.cancelTransitionFallback()
             case .unauthorized:
                 self.connectionStatus = "Bluetooth permission denied"
             default:
@@ -789,6 +812,7 @@ extension BleManager: CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         Task { @MainActor in
+            self.trace("BLE discovered \(peripheral.identifier) rssi=\(RSSI)")
             self.peripheral = peripheral
             peripheral.delegate = self
             self.connectionStatus = "Connecting..."
@@ -799,6 +823,7 @@ extension BleManager: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            self.trace("BLE connected \(peripheral.identifier) -> discovering services")
             self.connectionStatus = "Discovering services..."
             self.pairReassembler.reset()
             self.rspReassembler.reset()
@@ -812,6 +837,7 @@ extension BleManager: CBCentralManagerDelegate {
         error: Error?
     ) {
         Task { @MainActor in
+            self.trace("BLE disconnected \(peripheral.identifier) err=\(error?.localizedDescription ?? "none")")
             self.isConnected = false
             self.pairChar = nil
             self.cmdChar = nil
@@ -829,6 +855,7 @@ extension BleManager: CBCentralManagerDelegate {
         error: Error?
     ) {
         Task { @MainActor in
+            self.trace("BLE failed to connect \(peripheral.identifier) err=\(error?.localizedDescription ?? "none")")
             self.isConnected = false
             self.lastError = error?.localizedDescription ?? "Failed to connect"
             self.startScanning()
@@ -853,10 +880,12 @@ extension BleManager: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         Task { @MainActor in
             if let error {
+                self.trace("BLE discoverServices err=\(error.localizedDescription)")
                 self.lastError = error.localizedDescription
                 return
             }
             guard let service = peripheral.services?.first(where: { $0.uuid == self.serviceCBUUID }) else {
+                self.trace("BLE discoverServices missing Instant Hotspot service (count=\(peripheral.services?.count ?? 0))")
                 self.lastError = "Instant Hotspot service not found"
                 return
             }
@@ -874,6 +903,7 @@ extension BleManager: CBPeripheralDelegate {
     ) {
         Task { @MainActor in
             if let error {
+                self.trace("BLE discoverChars err=\(error.localizedDescription)")
                 self.lastError = error.localizedDescription
                 return
             }

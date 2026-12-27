@@ -14,6 +14,7 @@
             android:name="com.instanthotspot.ble.BleHotspotService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice" />
     </application>
 </manifest>
