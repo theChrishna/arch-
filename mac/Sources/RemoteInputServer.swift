@@ -91,6 +91,8 @@ final class RemoteInputServer: NSObject, ObservableObject {
     private var replySeq: UInt64 = 0
     private var lastNoFieldWarnSent: Date = .distantPast
     private var noFieldWarnActive: Bool = false
+    private var moveResidualX: CGFloat = 0
+    private var moveResidualY: CGFloat = 0
 
     override init() {
         let saved = UserDefaults.standard.bool(forKey: Self.enabledKey)
@@ -99,9 +101,14 @@ final class RemoteInputServer: NSObject, ObservableObject {
         refreshAccessibility()
         refreshLocalAddress()
         if saved {
-            // Delay start slightly so deviceKeyProvider is wired by InstantHotspotApp.init().
+            // Delay start slightly so providers are wired by InstantHotspotApp.init().
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isEnabled else { return }
+                self.start()
+            }
+            // One gentle retry in case Keychain wasn't ready during the first tick after launch.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, self.isEnabled, !self.isListening else { return }
                 self.start()
             }
         }
@@ -156,6 +163,7 @@ final class RemoteInputServer: NSObject, ObservableObject {
         let keys = availableDeviceKeys()
         guard !keys.isEmpty else {
             statusText = "Pair a device first"
+            logTrace?("INPUT start skipped: no paired device keys available")
             return
         }
         guard let port = NWEndpoint.Port(rawValue: Self.udpPort) else {
@@ -567,6 +575,15 @@ final class RemoteInputServer: NSObject, ObservableObject {
 
     private func moveCursor(dx: CGFloat, dy: CGFloat) {
         let current = CGEvent(source: nil)?.location ?? .zero
+        // Keep exact floating-point cursor position for silky motion, and accumulate
+        // subpixel residuals only for the integer delta fields Screen Zoom also reads.
+        let totalX = dx + moveResidualX
+        let totalY = dy + moveResidualY
+        let intDeltaX = totalX.rounded()
+        let intDeltaY = totalY.rounded()
+        moveResidualX = totalX - intDeltaX
+        moveResidualY = totalY - intDeltaY
+
         var next = CGPoint(x: current.x + dx, y: current.y + dy)
         let bounds = Self.combinedDisplayBounds()
         if !bounds.isEmpty {
@@ -577,6 +594,12 @@ final class RemoteInputServer: NSObject, ObservableObject {
         let src = CGEventSource(stateID: .privateState)
         if let evt = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: next, mouseButton: .left) {
             evt.flags = []
+            // Supply both integer & floating-point relative deltas so normal and zoomed-in
+            // panning both move smoothly without stepping or snapping.
+            evt.setIntegerValueField(.mouseEventDeltaX, value: Int64(intDeltaX))
+            evt.setIntegerValueField(.mouseEventDeltaY, value: Int64(intDeltaY))
+            evt.setDoubleValueField(.mouseEventDeltaX, value: Double(dx))
+            evt.setDoubleValueField(.mouseEventDeltaY, value: Double(dy))
             evt.post(tap: .cghidEventTap)
         }
     }

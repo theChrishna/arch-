@@ -321,6 +321,9 @@ struct InstantHotspotApp: App {
                 clipboard.updatePermissionNote()
                 remoteInput.refreshAccessibility()
                 remoteInput.refreshLocalAddress()
+                if remoteInput.isEnabled && !remoteInput.isListening {
+                    remoteInput.start()
+                }
             }
         } label: {
             Image(systemName: iconName)

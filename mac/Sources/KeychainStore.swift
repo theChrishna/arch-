@@ -179,6 +179,9 @@ enum KeychainStore {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else {
+            if status != errSecItemNotFound {
+                print("Keychain readItem account=\(account) OSStatus=\(status)")
+            }
             return nil
         }
         return data

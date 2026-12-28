@@ -253,9 +253,11 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                     val tapMaxMs = 260L
                     val doubleTapWindowMs = 280L
                     val doubleTapHoldMs = 150L
-                    val swipeThresholdPx = 38.dp.toPx()
+                    val swipeThresholdPx = 48.dp.toPx()
                     val pinchStepPx = 28.dp.toPx()
+                    val multiCooldownMs = 280L
                     var lastSingleTapUpMs = 0L
+                    var lastMultiGestureMs = 0L
 
                     awaitEachGesture {
                         val first = awaitFirstDown(requireUnconsumed = false)
@@ -272,7 +274,9 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                         var prevPinchDist = 0f
                         var pinchAccum = 0f
                         var didPinch = false
-                        var multiStart: Offset? = null
+                        var prevMultiPositions = emptyMap<androidx.compose.ui.input.pointer.PointerId, Offset>()
+                        var multiDeltaX = 0f
+                        var multiDeltaY = 0f
                         var multiFired = false
 
                         try {
@@ -346,25 +350,40 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                                     hadMid = true
                                     active.forEach { it.consume() }
                                 } else if (active.size >= 3) {
-                                    val cx = active.sumOf { it.position.x.toDouble() }.toFloat() / active.size
-                                    val cy = active.sumOf { it.position.y.toDouble() }.toFloat() / active.size
-                                    val centroid = Offset(cx, cy)
-                                    val start = multiStart ?: centroid.also { multiStart = it }
-                                    if (!multiFired) {
-                                        val dx = centroid.x - start.x
-                                        val dy = centroid.y - start.y
-                                        if (hypot(dx, dy) >= swipeThresholdPx) {
-                                            val gesture = if (abs(dx) > abs(dy)) {
-                                                if (dx > 0f) RemoteInputClient.GESTURE_SWIPE_RIGHT
-                                                else RemoteInputClient.GESTURE_SWIPE_LEFT
-                                            } else {
-                                                if (dy > 0f) RemoteInputClient.GESTURE_SWIPE_DOWN
-                                                else RemoteInputClient.GESTURE_SWIPE_UP
+                                    // Track per-pointer deltas by PointerId so a 4th finger landing or
+                                    // lifting unevenly NEVER teleports the centroid in the opposite direction.
+                                    val currMap = active.associate { it.id to it.position }
+                                    if (!multiFired && currMap.size == prevMultiPositions.size) {
+                                        var sumDx = 0f
+                                        var sumDy = 0f
+                                        var matched = 0
+                                        for ((id, pos) in currMap) {
+                                            val prevPos = prevMultiPositions[id] ?: continue
+                                            sumDx += (pos.x - prevPos.x)
+                                            sumDy += (pos.y - prevPos.y)
+                                            matched++
+                                        }
+                                        if (matched >= 3) {
+                                            multiDeltaX += sumDx / matched
+                                            multiDeltaY += sumDy / matched
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastMultiGestureMs >= multiCooldownMs &&
+                                                hypot(multiDeltaX, multiDeltaY) >= swipeThresholdPx
+                                            ) {
+                                                val gesture = if (abs(multiDeltaX) > abs(multiDeltaY)) {
+                                                    if (multiDeltaX > 0f) RemoteInputClient.GESTURE_SWIPE_RIGHT
+                                                    else RemoteInputClient.GESTURE_SWIPE_LEFT
+                                                } else {
+                                                    if (multiDeltaY > 0f) RemoteInputClient.GESTURE_SWIPE_DOWN
+                                                    else RemoteInputClient.GESTURE_SWIPE_UP
+                                                }
+                                                client.sendGesture(host, currentPort(), gesture)
+                                                lastMultiGestureMs = now
+                                                multiFired = true
                                             }
-                                            client.sendGesture(host, currentPort(), gesture)
-                                            multiFired = true
                                         }
                                     }
+                                    prevMultiPositions = currMap
                                     active.forEach { it.consume() }
                                 }
                             } while (event.changes.any { it.pressed })
