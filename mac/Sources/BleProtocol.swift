@@ -20,6 +20,7 @@ enum BleConstants {
     static let msgCmdOff: UInt8 = 0x23
     static let msgCmdGetApCreds: UInt8 = 0x24
     static let msgCmdSetClip: UInt8 = 0x25
+    static let msgCmdSetMacEndpoint: UInt8 = 0x26
 
     static let msgRspChallenge: UInt8 = 0x30
     static let msgRspResult: UInt8 = 0x31
@@ -189,6 +190,25 @@ enum BleCrypto {
 
     static func commandTag(deviceKey: Data, cmd: UInt8, counterBe: Data, challenge: Data) -> Data {
         hmacSha256(key: deviceKey, Data("IH-CMD-V1".utf8), Data([cmd]), counterBe, challenge)
+    }
+
+    static func macEndpointTag(
+        deviceKey: Data,
+        counterBe: Data,
+        challenge: Data,
+        portBe: Data,
+        hostLen: UInt8,
+        hostBytes: Data
+    ) -> Data {
+        hmacSha256(
+            key: deviceKey,
+            Data("IH-MAC-EP-V1".utf8),
+            counterBe,
+            challenge,
+            portBe,
+            Data([hostLen]),
+            hostBytes
+        )
     }
 
     static func responseTag(

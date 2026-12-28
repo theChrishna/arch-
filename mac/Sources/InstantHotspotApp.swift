@@ -5,16 +5,19 @@ struct InstantHotspotApp: App {
     @StateObject private var ble: BleManager
     @StateObject private var wifi: WifiJoiner
     @StateObject private var clipboard: ClipboardSyncManager
+    @StateObject private var remoteInput: RemoteInputServer
     @StateObject private var loginItem = LaunchAtLogin()
 
     init() {
         let bleManager = BleManager()
         let wifiJoiner = WifiJoiner()
         let clipManager = ClipboardSyncManager()
-        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager)
+        let inputServer = RemoteInputServer()
+        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager, remoteInput: inputServer)
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
         _clipboard = StateObject(wrappedValue: clipManager)
+        _remoteInput = StateObject(wrappedValue: inputServer)
     }
 
     var body: some Scene {
@@ -41,7 +44,7 @@ struct InstantHotspotApp: App {
 
                 Divider()
 
-                if ble.isPaired {
+                if ble.isPaired && !ble.isAddingDevice {
                     HStack(spacing: 8) {
                         Button("ON") {
                             wifi.clearStatus()
@@ -149,9 +152,9 @@ struct InstantHotspotApp: App {
                         }
                     }
                 } else {
-                    Text("1. On your phone, tap Enable Pairing (2 min).")
+                    Text(ble.isAddingDevice ? "1. Enable Pairing on the new device." : "1. On your phone, tap Enable Pairing (2 min).")
                         .font(.caption)
-                    Text("2. Click Pair below, then type the 6-digit code into your phone.")
+                    Text("2. Click Pair below, then type the 6-digit code into your device.")
                         .font(.caption)
                     if let code = ble.pairingCode {
                         Text(code)
@@ -161,11 +164,69 @@ struct InstantHotspotApp: App {
                             .background(Color.accentColor.opacity(0.12))
                             .cornerRadius(8)
                     }
-                    Button(ble.pairingActive ? "Restart Pair" : "Pair") {
-                        ble.startPair()
+                    HStack(spacing: 8) {
+                        Button(ble.pairingActive ? "Restart Pair" : "Pair") {
+                            ble.startPair()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ble.isConnected)
+                        if ble.isAddingDevice {
+                            Button("Cancel") {
+                                ble.cancelAddDevice()
+                            }
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!ble.isConnected)
+                }
+
+                if !ble.pairedDevices.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Paired devices")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if ble.isAddingDevice {
+                                Button("Cancel") { ble.cancelAddDevice() }
+                                    .font(.caption2)
+                                    .buttonStyle(.borderless)
+                            } else {
+                                Button("+ Add Device") { ble.startAddDevice() }
+                                    .font(.caption2)
+                                    .buttonStyle(.borderless)
+                            }
+                        }
+                        ForEach(ble.pairedDevices) { dev in
+                            HStack(spacing: 6) {
+                                Button {
+                                    ble.selectDevice(id: dev.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: (ble.activeDeviceId == dev.id && !ble.isAddingDevice) ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption2)
+                                        Text(dev.name)
+                                            .font(.caption2)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                Button("Remove") {
+                                    ble.removeDevice(id: dev.id)
+                                }
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                } else if ble.isPaired {
+                    HStack {
+                        Spacer()
+                        Button("+ Add Another Device") { ble.startAddDevice() }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                    }
                 }
 
                 Divider()
@@ -201,6 +262,32 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Remote trackpad & keyboard", isOn: $remoteInput.isEnabled)
+                        .font(.caption)
+                    if remoteInput.isEnabled {
+                        LabeledRow("Input", remoteInput.statusText)
+                            .font(.caption2)
+                            .foregroundColor(remoteInput.accessibilityGranted ? .secondary : .orange)
+                        if !remoteInput.accessibilityGranted {
+                            HStack(spacing: 8) {
+                                Button("Allow Accessibility Control") {
+                                    remoteInput.requestAccessibility()
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                                Button("Reveal in Finder") {
+                                    remoteInput.revealAppInFinder()
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
                     Toggle("Start at login", isOn: Binding(
                         get: { loginItem.isEnabled },
                         set: { loginItem.setEnabled($0) }
@@ -216,7 +303,7 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 HStack {
-                    if ble.isPaired {
+                    if ble.isPaired && !ble.isAddingDevice {
                         Button("Unpair") { ble.unpair() }
                             .buttonStyle(.borderless)
                             .font(.caption)
@@ -232,6 +319,8 @@ struct InstantHotspotApp: App {
             .onAppear {
                 loginItem.refresh()
                 clipboard.updatePermissionNote()
+                remoteInput.refreshAccessibility()
+                remoteInput.refreshLocalAddress()
             }
         } label: {
             Image(systemName: iconName)
@@ -240,7 +329,13 @@ struct InstantHotspotApp: App {
     }
 
     @MainActor
-    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager) {
+    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager, remoteInput: RemoteInputServer) {
+        remoteInput.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
+        remoteInput.deviceKeyProvider = { KeychainStore.loadDeviceKey() }
+        remoteInput.logTrace = { line in ble.logExternalTrace(line) }
+        ble.macEndpointProvider = {
+            RemoteInputServer.localIPv4Addresses().first.map { ($0, Int(RemoteInputServer.udpPort)) }
+        }
         ble.onHotspotConfirmedOn = {
             if wifi.autoConnectEnabled {
                 wifi.joinHotspot()

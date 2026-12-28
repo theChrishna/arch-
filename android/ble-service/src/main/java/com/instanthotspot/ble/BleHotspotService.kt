@@ -1060,6 +1060,12 @@ class BleHotspotService : Service() {
             return
         }
 
+        // Variable-length authenticated Mac endpoint hint (auto-fills Trackpad & Keyboard IP).
+        if (cmd == BleConstants.MSG_CMD_SET_MAC_ENDPOINT) {
+            handleSetMacEndpointCommand(device, rspChar, deviceKey, msg)
+            return
+        }
+
         // Fixed command allowlist ONLY: STATUS, ON, OFF, GET_AP_CREDS.
         if (cmd != BleConstants.MSG_CMD_STATUS &&
             cmd != BleConstants.MSG_CMD_ON &&
@@ -1245,6 +1251,68 @@ class BleHotspotService : Service() {
         System.arraycopy(msgBytes, 0, out, o, msgBytes.size); o += msgBytes.size
         System.arraycopy(tag, 0, out, o, tag.size)
         enqueueMessage(device, rspChar, out)
+    }
+
+    private fun handleSetMacEndpointCommand(
+        device: BluetoothDevice,
+        rspChar: BluetoothGattCharacteristic,
+        deviceKey: ByteArray,
+        msg: ByteArray,
+    ) {
+        val headerLen = 1 + 8 + BleConstants.NONCE_LEN + 2 + 1
+        if (msg.size < headerLen + BleConstants.HASH_LEN + 1) {
+            sendError(device, rspChar, "MAC_EP_BAD_LEN")
+            return
+        }
+        var o = 1
+        val counterBe = msg.copyOfRange(o, o + 8); o += 8
+        val counter = BleCrypto.bytesBeToLong(counterBe)
+        val challenge = msg.copyOfRange(o, o + BleConstants.NONCE_LEN); o += BleConstants.NONCE_LEN
+        val portBe = msg.copyOfRange(o, o + 2); o += 2
+        val port = ((portBe[0].toInt() and 0xFF) shl 8) or (portBe[1].toInt() and 0xFF)
+        val hostLenByte = msg[o]; o += 1
+        val hostLen = hostLenByte.toInt() and 0xFF
+        if (hostLen == 0 || hostLen > 64 || msg.size != o + hostLen + BleConstants.HASH_LEN) {
+            sendError(device, rspChar, "MAC_EP_BAD_HOST")
+            return
+        }
+        val hostBytes = msg.copyOfRange(o, o + hostLen); o += hostLen
+        val providedTag = msg.copyOfRange(o, o + BleConstants.HASH_LEN)
+
+        val expectedChallenge = activeChallenge
+        val challengeValid = expectedChallenge != null &&
+            System.currentTimeMillis() <= activeChallengeExpiresAtMs &&
+            BleCrypto.constantTimeEquals(expectedChallenge, challenge)
+        activeChallenge = null
+        if (!challengeValid) {
+            sendError(device, rspChar, "BAD_CHALLENGE")
+            return
+        }
+        val expectedTag = BleCrypto.macEndpointTag(deviceKey, counterBe, challenge, portBe, hostLenByte, hostBytes)
+        if (!BleCrypto.constantTimeEquals(expectedTag, providedTag)) {
+            sendError(device, rspChar, "BAD_AUTH")
+            return
+        }
+        val lastCounter = pairingStore.getLastCounter()
+        if (counter <= lastCounter) {
+            sendError(device, rspChar, "REPLAY_COUNTER")
+            return
+        }
+        pairingStore.saveLastCounter(counter)
+
+        val host = String(hostBytes, Charsets.UTF_8).trim()
+        if (host.isEmpty() || port !in 1..65535) {
+            sendError(device, rspChar, "MAC_EP_INVALID")
+            return
+        }
+        getSharedPreferences("ih_remote_input", Context.MODE_PRIVATE)
+            .edit()
+            .putString("mac_host", host)
+            .putInt("mac_port", port)
+            .apply()
+        BleStateBus.update { it.copy(macEndpointHost = host, macEndpointPort = port) }
+        Log.i(TAG, "RX MAC_ENDPOINT ok -> $host:$port")
+        sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_UNKNOWN, 0, challenge, "$host:$port")
     }
 
     private suspend fun handleSetClipCommand(

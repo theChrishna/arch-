@@ -17,6 +17,8 @@ swiftc \
   -framework CoreBluetooth \
   -framework CoreWLAN \
   -framework CoreLocation \
+  -framework Network \
+  -framework ApplicationServices \
   -framework ServiceManagement \
   -framework CryptoKit \
   -framework Security \
@@ -26,6 +28,7 @@ swiftc \
   "$DIR/Sources/WifiJoiner.swift" \
   "$DIR/Sources/BleManager.swift" \
   "$DIR/Sources/ClipboardSyncManager.swift" \
+  "$DIR/Sources/RemoteInputServer.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"
 

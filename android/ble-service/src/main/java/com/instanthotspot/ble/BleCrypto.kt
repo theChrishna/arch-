@@ -143,6 +143,23 @@ object BleCrypto {
             challenge,
         )
 
+    fun macEndpointTag(
+        deviceKey: ByteArray,
+        counterBe: ByteArray,
+        challenge: ByteArray,
+        portBe: ByteArray,
+        hostLen: Byte,
+        hostBytes: ByteArray,
+    ): ByteArray = hmacSha256(
+        deviceKey,
+        "IH-MAC-EP-V1".toByteArray(Charsets.UTF_8),
+        counterBe,
+        challenge,
+        portBe,
+        byteArrayOf(hostLen),
+        hostBytes,
+    )
+
     fun responseTag(
         deviceKey: ByteArray,
         state: Byte,

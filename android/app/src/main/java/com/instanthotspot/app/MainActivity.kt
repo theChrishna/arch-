@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -63,7 +64,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    InstantHotspotScreen(controller)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .safeDrawingPadding(),
+                    ) {
+                        InstantHotspotScreen(controller)
+                    }
                 }
             }
         }
@@ -86,6 +93,7 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     var connectPort by remember { mutableStateOf("") }
     var showRepairFields by remember { mutableStateOf(false) }
     var macCodeInput by remember { mutableStateOf("") }
+    var showRemoteInput by remember { mutableStateOf(false) }
     var bgHealth by remember { mutableStateOf(BackgroundReliability.readHealth(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -170,6 +178,11 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                 append(" (${state.interfaces.joinToString()})")
             }
         }
+    }
+
+    if (showRemoteInput) {
+        RemoteInputScreen(onBack = { showRemoteInput = false })
+        return
     }
 
     Column(
@@ -518,6 +531,16 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                             ) {
                                 Text("Unpair")
                             }
+                        }
+                    }
+
+                    if (bleState.paired) {
+                        HorizontalDivider()
+                        OutlinedButton(
+                            onClick = { showRemoteInput = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open Trackpad & Keyboard")
                         }
                     }
                 }

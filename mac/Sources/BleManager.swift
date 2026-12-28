@@ -7,6 +7,9 @@ final class BleManager: NSObject, ObservableObject {
     @Published var connectionStatus: String = "Starting..."
     @Published var isConnected: Bool = false
     @Published var isPaired: Bool = false
+    @Published var pairedDevices: [PairedDeviceRecord] = []
+    @Published var activeDeviceId: String? = nil
+    @Published var isAddingDevice: Bool = false
     @Published var hotspotLabel: String = "Unknown"
     @Published var isBusy: Bool = false
     @Published var pairingCode: String? = nil
@@ -26,10 +29,13 @@ final class BleManager: NSObject, ObservableObject {
     var onClipAckReceived: ((_ ok: Bool, _ status: String) -> Void)?
     var onHelperStoppedChanged: ((Bool) -> Void)?
     var onReadyForClipFlush: (() -> Void)?
+    /// Provides the Mac's current preferred LAN IPv4 + UDP port so it can auto-fill on paired devices.
+    var macEndpointProvider: (() -> (host: String, port: Int)?)?
     private var pendingClipPacketBuilder: ((_ deviceKey: Data, _ counterBe: Data, _ challenge: Data) -> Data?)?
     private var pendingClipCreatedAtMs: Int64 = 0
     private var waitingToNotifyOn = false
     private var shouldSyncCredsWhenIdle = false
+    private var shouldSendMacEndpointWhenIdle = false
 
     private let serviceCBUUID = CBUUID(string: BleConstants.serviceUUID)
     private let pairCharCBUUID = CBUUID(string: BleConstants.pairCharUUID)
@@ -102,8 +108,7 @@ final class BleManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        deviceKey = KeychainStore.loadDeviceKey()
-        isPaired = (deviceKey != nil)
+        reloadPairedDevices()
         if let idx = CommandLine.arguments.firstIndex(of: "--stress-test"),
            idx + 1 < CommandLine.arguments.count,
            let n = Int(CommandLine.arguments[idx + 1]), n > 0 {
@@ -167,6 +172,96 @@ final class BleManager: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 35, execute: work)
     }
 
+    private func reloadPairedDevices() {
+        pairedDevices = KeychainStore.loadPairedDevices()
+        activeDeviceId = KeychainStore.activeDeviceId()
+        if let id = activeDeviceId {
+            deviceKey = KeychainStore.loadDeviceKey(for: id)
+        } else {
+            deviceKey = KeychainStore.loadDeviceKey()
+        }
+        isPaired = (deviceKey != nil)
+    }
+
+    func startAddDevice() {
+        isAddingDevice = true
+        pairingCode = nil
+        pairingActive = false
+        pendingPair = nil
+        lastError = "None"
+        lastResult = "Turn on Enable Pairing on the new device..."
+        hotspotLabel = "Unknown"
+        if let p = peripheral {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+        }
+        isConnected = false
+        pairChar = nil
+        cmdChar = nil
+        rspChar = nil
+        shouldSyncCredsWhenIdle = false
+        shouldSendMacEndpointWhenIdle = false
+        clearCommandState()
+        cancelTransitionFallback()
+        startScanning()
+    }
+
+    func cancelAddDevice() {
+        isAddingDevice = false
+        pairingCode = nil
+        pairingActive = false
+        pendingPair = nil
+        if let p = peripheral {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+        }
+        isConnected = false
+        startScanning()
+    }
+
+    func selectDevice(id: String) {
+        guard pairedDevices.contains(where: { $0.id == id }) else { return }
+        if activeDeviceId == id && !isAddingDevice { return }
+        isAddingDevice = false
+        KeychainStore.setActiveDevice(id: id)
+        reloadPairedDevices()
+        hotspotLabel = "Unknown"
+        lastEventSeq = 0
+        lastError = "None"
+        lastResult = "Switching device..."
+        if let p = peripheral {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+        }
+        isConnected = false
+        pairChar = nil
+        cmdChar = nil
+        rspChar = nil
+        shouldSyncCredsWhenIdle = false
+        shouldSendMacEndpointWhenIdle = false
+        clearCommandState()
+        cancelTransitionFallback()
+        startScanning()
+    }
+
+    func removeDevice(id: String) {
+        let wasActive = (activeDeviceId == id)
+        KeychainStore.removePairedDevice(id: id)
+        reloadPairedDevices()
+        if wasActive {
+            if let p = peripheral {
+                central.cancelPeripheralConnection(p)
+                peripheral = nil
+            }
+            isConnected = false
+            hotspotLabel = "Unknown"
+            lastEventSeq = 0
+            lastResult = "Device removed"
+            lastError = "None"
+            startScanning()
+        }
+    }
+
     func startPair() {
         guard isConnected, let pairChar else {
             lastError = "Not connected to phone"
@@ -181,6 +276,10 @@ final class BleManager: NSObject, ObservableObject {
     }
 
     func unpair() {
+        if let id = activeDeviceId {
+            removeDevice(id: id)
+            return
+        }
         KeychainStore.deleteDeviceKey()
         deviceKey = nil
         isPaired = false
@@ -191,6 +290,22 @@ final class BleManager: NSObject, ObservableObject {
         hotspotLabel = "Unknown"
         lastResult = "Unpaired"
         lastError = "None"
+    }
+
+    func sendMacEndpointIfReady() {
+        guard isConnected, isPaired, deviceKey != nil, let ep = macEndpointProvider?(), !ep.host.isEmpty else {
+            shouldSendMacEndpointWhenIdle = false
+            return
+        }
+        if isBusy && pendingCommand != BleConstants.msgCmdSetClip {
+            shouldSendMacEndpointWhenIdle = true
+            return
+        }
+        if pendingCommand == BleConstants.msgCmdSetClip {
+            clearCommandState()
+        }
+        shouldSendMacEndpointWhenIdle = false
+        requestCommand(BleConstants.msgCmdSetMacEndpoint, label: "Syncing Mac IP...")
     }
 
     func sendStatus() {
@@ -383,7 +498,15 @@ final class BleManager: NSObject, ObservableObject {
     }
 
     private func maybeFlushDeferredClip() {
-        guard isConnected, isPaired, !isBusy, !shouldSyncCredsWhenIdle else { return }
+        guard isConnected, isPaired, !isBusy else { return }
+        if shouldSyncCredsWhenIdle {
+            requestApCreds()
+            return
+        }
+        if shouldSendMacEndpointWhenIdle {
+            sendMacEndpointIfReady()
+            return
+        }
         if pendingClipPacketBuilder != nil {
             let b = pendingClipPacketBuilder!
             let ts = pendingClipCreatedAtMs
@@ -393,15 +516,28 @@ final class BleManager: NSObject, ObservableObject {
         }
     }
 
+    private func shouldAcceptPeripheral(_ candidate: CBPeripheral) -> Bool {
+        let candId = candidate.identifier.uuidString
+        if isAddingDevice {
+            // When adding a new device, skip devices already paired.
+            return !pairedDevices.contains(where: { $0.id == candId })
+        }
+        if let targetId = activeDeviceId {
+            // Strictly connect only to the selected paired device (prevents bouncing between phone & tablet!).
+            return candId == targetId
+        }
+        return true
+    }
+
     private func startScanning() {
         guard central.state == .poweredOn else {
             trace("SCAN skipped (central state=\(central.state.rawValue))")
             return
         }
-        // Check if the phone is already connected at system level so scanning doesn't miss it.
+        // Check if the target device is already connected at system level so scanning doesn't miss it.
         let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [serviceCBUUID])
-        trace("SCAN start (retrieveConnected count=\(alreadyConnected.count))")
-        if let existing = alreadyConnected.first {
+        trace("SCAN start (retrieveConnected count=\(alreadyConnected.count) adding=\(isAddingDevice) target=\(activeDeviceId ?? "any"))")
+        if let existing = alreadyConnected.first(where: { shouldAcceptPeripheral($0) }) {
             trace("SCAN found already-connected peripheral \(existing.identifier) state=\(existing.state.rawValue) -> connecting")
             self.peripheral = existing
             existing.delegate = self
@@ -410,7 +546,7 @@ final class BleManager: NSObject, ObservableObject {
             central.connect(existing, options: nil)
             return
         }
-        connectionStatus = "Scanning for phone..."
+        connectionStatus = isAddingDevice ? "Scanning for new device..." : "Scanning for device..."
         central.scanForPeripherals(
             withServices: [serviceCBUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
@@ -519,15 +655,24 @@ final class BleManager: NSObject, ObservableObject {
                 return
             }
 
-            KeychainStore.saveDeviceKey(dKey)
-            deviceKey = dKey
-            isPaired = true
+            if let p = peripheral {
+                let rawName = p.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let label = rawName.isEmpty ? "Device \(pairedDevices.count + 1)" : rawName
+                KeychainStore.savePairedDevice(id: p.identifier.uuidString, name: label, key: dKey)
+                reloadPairedDevices()
+            } else {
+                KeychainStore.saveDeviceKey(dKey)
+                deviceKey = dKey
+                isPaired = true
+            }
+            isAddingDevice = false
             pairingActive = false
             pairingCode = nil
             pendingPair = nil
             lastEventSeq = 0
             lastResult = "Paired successfully"
             lastError = "None"
+            shouldSendMacEndpointWhenIdle = true
             sendStatus()
 
         case BleConstants.msgPairFail:
@@ -563,7 +708,7 @@ final class BleManager: NSObject, ObservableObject {
                 return
             }
             let challenge = msg.subdata(in: 1..<(1 + BleConstants.nonceLen))
-            let counter = KeychainStore.nextCounter()
+            let counter = KeychainStore.nextCounter(for: activeDeviceId)
             let counterBe = BleCrypto.uint64ToBe(counter)
             if cmd == BleConstants.msgCmdSetClip {
                 guard let builder = pendingClipPacketBuilder,
@@ -576,6 +721,37 @@ final class BleManager: NSObject, ObservableObject {
                 inflightChallenge = challenge
                 signedCommandSentAt = Date()
                 trace("TX CLIP cmd=0x25 counter=\(counter) len=\(packet.count)")
+                writeMessage(packet, to: cmdChar)
+                return
+            }
+            if cmd == BleConstants.msgCmdSetMacEndpoint {
+                guard let ep = macEndpointProvider?(), !ep.host.isEmpty else {
+                    clearCommandState()
+                    maybeFlushDeferredClip()
+                    return
+                }
+                let hostBytes = Data(ep.host.utf8.prefix(64))
+                let p = UInt16(clamping: ep.port)
+                let portBe = Data([UInt8((p >> 8) & 0xFF), UInt8(p & 0xFF)])
+                let hostLen = UInt8(hostBytes.count)
+                let tag = BleCrypto.macEndpointTag(
+                    deviceKey: dKey,
+                    counterBe: counterBe,
+                    challenge: challenge,
+                    portBe: portBe,
+                    hostLen: hostLen,
+                    hostBytes: hostBytes
+                )
+                var packet = Data([cmd])
+                packet.append(counterBe)
+                packet.append(challenge)
+                packet.append(portBe)
+                packet.append(hostLen)
+                packet.append(hostBytes)
+                packet.append(tag)
+                inflightChallenge = challenge
+                signedCommandSentAt = Date()
+                trace("TX MAC_ENDPOINT cmd=0x26 counter=\(counter) ip=\(ep.host):\(ep.port)")
                 writeMessage(packet, to: cmdChar)
                 return
             }
@@ -599,9 +775,13 @@ final class BleManager: NSObject, ObservableObject {
                 onApCredsSyncFailed?(errText)
                 lastResult = "Could not sync Wi-Fi details"
                 lastError = "Phone rejected credential sync: \(errText)"
+                maybeFlushDeferredClip()
             } else if failedCmd == BleConstants.msgCmdSetClip {
                 pendingClipPacketBuilder = nil
                 onClipAckReceived?(false, errText)
+                maybeFlushDeferredClip()
+            } else if failedCmd == BleConstants.msgCmdSetMacEndpoint {
+                trace("RX MAC_ENDPOINT error: \(errText)")
                 maybeFlushDeferredClip()
             } else {
                 lastError = "Phone rejected command: \(errText)"
@@ -764,13 +944,20 @@ final class BleManager: NSObject, ObservableObject {
             }
 
             inflightChallenge = nil
+            let completedCmd = pendingCommand
             clearCommandState()
             let errCode = BleCrypto.beToInt32(errBe)
             let info = String(data: msgBytes, encoding: .utf8) ?? ""
-            trace("RX RESULT ok state=\(state) errCode=\(errCode) info=\(info)")
-            applyHotspotState(state, info: info, errCode: errCode, isEvent: false)
+            trace("RX RESULT ok cmd=0x\(String(format: "%02x", completedCmd ?? 0)) state=\(state) errCode=\(errCode) info=\(info)")
+            if completedCmd != BleConstants.msgCmdSetMacEndpoint {
+                applyHotspotState(state, info: info, errCode: errCode, isEvent: false)
+            } else {
+                trace("RX MAC_ENDPOINT ack ok (\(info))")
+            }
             if shouldSyncCredsWhenIdle && !isBusy && isConnected && isPaired {
                 requestApCreds()
+            } else if shouldSendMacEndpointWhenIdle && !isBusy && isConnected && isPaired {
+                sendMacEndpointIfReady()
             } else {
                 maybeFlushDeferredClip()
             }
@@ -934,6 +1121,10 @@ extension BleManager: CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         Task { @MainActor in
+            guard self.shouldAcceptPeripheral(peripheral) else {
+                self.trace("BLE ignored non-target peripheral \(peripheral.identifier)")
+                return
+            }
             self.trace("BLE discovered \(peripheral.identifier) rssi=\(RSSI)")
             self.peripheral = peripheral
             peripheral.delegate = self
@@ -1044,8 +1235,9 @@ extension BleManager: CBPeripheralDelegate {
                 self.isConnected = true
                 self.connectionStatus = "Connected"
                 self.lastEventSeq = 0
-                if self.isPaired {
+                if self.isPaired && !self.isAddingDevice {
                     self.shouldSyncCredsWhenIdle = true
+                    self.shouldSendMacEndpointWhenIdle = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                         self.sendStatus()
                     }

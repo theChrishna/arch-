@@ -19,6 +19,8 @@ data class BleUiState(
     val clipboardEnabled: Boolean = true,
     val clipboardPaused: Boolean = false,
     val clipboardStatus: String = "Idle",
+    val macEndpointHost: String? = null,
+    val macEndpointPort: Int = 49555,
 )
 
 object BleStateBus {

@@ -27,6 +27,7 @@ object BleConstants {
     const val MSG_CMD_OFF: Byte = 0x23
     const val MSG_CMD_GET_AP_CREDS: Byte = 0x24
     const val MSG_CMD_SET_CLIP: Byte = 0x25
+    const val MSG_CMD_SET_MAC_ENDPOINT: Byte = 0x26
 
     // Response messages
     const val MSG_RSP_CHALLENGE: Byte = 0x30
