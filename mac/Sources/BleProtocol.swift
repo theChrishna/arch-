@@ -19,12 +19,21 @@ enum BleConstants {
     static let msgCmdOn: UInt8 = 0x22
     static let msgCmdOff: UInt8 = 0x23
     static let msgCmdGetApCreds: UInt8 = 0x24
+    static let msgCmdSetClip: UInt8 = 0x25
 
     static let msgRspChallenge: UInt8 = 0x30
     static let msgRspResult: UInt8 = 0x31
     static let msgRspError: UInt8 = 0x32
     static let msgRspEvent: UInt8 = 0x33
     static let msgRspApCreds: UInt8 = 0x34
+    static let msgEvtClip: UInt8 = 0x35
+    static let msgRspClipAck: UInt8 = 0x36
+
+    static let clipDirPhoneToMac: UInt8 = 0x01
+    static let clipDirMacToPhone: UInt8 = 0x02
+    static let clipTtlMs: Int64 = 120_000
+    static let maxClipBytesBle = 4096
+    static let maxFutureSkewMs: Int64 = 30_000
 
     static let stateUnknown: UInt8 = 0
     static let stateOff: UInt8 = 1
@@ -231,6 +240,25 @@ enum BleCrypto {
         )
     }
 
+    /// Separate AES-256-GCM key derived from the pairing key for clipboard sync.
+    static func deriveClipKey(deviceKey: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: deviceKey),
+            salt: Data("IH-CLIP-SALT-V1".utf8),
+            info: Data("IH-CLIP-KEY-V1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    static func encryptAesGcm(key: SymmetricKey, plaintext: Data, aad: Data) throws -> (nonce: Data, ctAndTag: Data) {
+        let nonceBytes = randomBytes(gcmNonceLen)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
+        var ctAndTag = Data(sealed.ciphertext)
+        ctAndTag.append(sealed.tag)
+        return (nonceBytes, ctAndTag)
+    }
+
     static func decryptAesGcm(key: SymmetricKey, nonce: Data, ctAndTag: Data, aad: Data) throws -> Data {
         guard nonce.count == gcmNonceLen, ctAndTag.count >= gcmTagLen else {
             throw CryptoKitError.incorrectParameterSize
@@ -244,6 +272,15 @@ enum BleCrypto {
             tag: tag
         )
         return try AES.GCM.open(sealedBox, using: key, authenticating: aad)
+    }
+
+    static func int64ToBe(_ value: Int64) -> Data {
+        var big = value.bigEndian
+        return Data(bytes: &big, count: 8)
+    }
+
+    static func beToInt64(_ data: Data) -> Int64 {
+        Int64(bitPattern: beToUInt64(data))
     }
 
     static func uint64ToBe(_ value: UInt64) -> Data {

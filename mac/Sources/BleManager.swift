@@ -21,6 +21,13 @@ final class BleManager: NSObject, ObservableObject {
     var onApCredsReceived: ((String, String) -> Bool)?
     /// Fired when a credential sync fails (error message is non-secret).
     var onApCredsSyncFailed: ((String) -> Void)?
+    /// Clipboard sync hooks (low priority — hotspot commands always preempt).
+    var onClipEventReceived: ((_ deviceKey: Data, _ seq: UInt64, _ createdAtMs: Int64, _ gcmNonce: Data, _ ctAndTag: Data) -> Void)?
+    var onClipAckReceived: ((_ ok: Bool, _ status: String) -> Void)?
+    var onHelperStoppedChanged: ((Bool) -> Void)?
+    var onReadyForClipFlush: (() -> Void)?
+    private var pendingClipPacketBuilder: ((_ deviceKey: Data, _ counterBe: Data, _ challenge: Data) -> Data?)?
+    private var pendingClipCreatedAtMs: Int64 = 0
     private var waitingToNotifyOn = false
     private var shouldSyncCredsWhenIdle = false
 
@@ -208,12 +215,46 @@ final class BleManager: NSObject, ObservableObject {
         guard isConnected, isPaired, deviceKey != nil else {
             return
         }
-        if isBusy {
+        if isBusy && pendingCommand != BleConstants.msgCmdSetClip {
             shouldSyncCredsWhenIdle = true
             return
         }
+        if pendingCommand == BleConstants.msgCmdSetClip {
+            // Hotspot/credential requests always preempt clipboard transfers.
+            clearCommandState()
+        }
         shouldSyncCredsWhenIdle = false
         requestCommand(BleConstants.msgCmdGetApCreds, label: "Syncing Wi-Fi details...")
+    }
+
+    func logExternalTrace(_ line: String) {
+        trace(line)
+    }
+
+    /// Queues an encrypted clipboard write at LOWER priority than hotspot commands.
+    /// Returns true if accepted for sending (either immediately or right after the active hotspot command).
+    func sendEncryptedClip(
+        createdAtMs: Int64,
+        builder: @escaping (_ deviceKey: Data, _ counterBe: Data, _ challenge: Data) -> Data?
+    ) -> Bool {
+        guard isConnected, isPaired, deviceKey != nil, let cmdChar else {
+            return false
+        }
+        pendingClipPacketBuilder = builder
+        pendingClipCreatedAtMs = createdAtMs
+        // Never interrupt a hotspot command in flight.
+        if isBusy {
+            trace("CLIP deferred behind active cmd=0x\(String(format: "%02x", pendingCommand ?? 0))")
+            return true
+        }
+        pendingCommand = BleConstants.msgCmdSetClip
+        inflightChallenge = nil
+        signedCommandSentAt = nil
+        isBusy = true
+        trace("CLIP request cmd=0x25 -> sending GET_CHALLENGE")
+        startCommandTimeout()
+        writeMessage(Data([BleConstants.msgGetChallenge]), to: cmdChar)
+        return true
     }
 
     private func requestCommand(_ cmd: UInt8, label: String) {
@@ -224,6 +265,15 @@ final class BleManager: NSObject, ObservableObject {
         guard isPaired, deviceKey != nil else {
             lastError = "Pair this Mac with your phone first"
             return
+        }
+        // Hotspot commands ALWAYS preempt an in-flight clipboard command.
+        if pendingCommand == BleConstants.msgCmdSetClip {
+            trace("CMD 0x\(String(format: "%02x", cmd)) preempting in-flight CLIP")
+            commandTimeoutWork?.cancel()
+            commandTimeoutWork = nil
+            inflightChallenge = nil
+            pendingCommand = nil
+            isBusy = false
         }
         pendingCommand = cmd
         signedCommandSentAt = nil
@@ -329,6 +379,17 @@ final class BleManager: NSObject, ObservableObject {
         trace("TX char=\(characteristic.uuid.uuidString) type=0x\(String(format: "%02x", payload.first ?? 0)) payloadLen=\(payload.count) frames=\(frames.count) maxWrite=\(maxWrite)")
         for frame in frames {
             peripheral.writeValue(frame, for: characteristic, type: .withResponse)
+        }
+    }
+
+    private func maybeFlushDeferredClip() {
+        guard isConnected, isPaired, !isBusy, !shouldSyncCredsWhenIdle else { return }
+        if pendingClipPacketBuilder != nil {
+            let b = pendingClipPacketBuilder!
+            let ts = pendingClipCreatedAtMs
+            _ = sendEncryptedClip(createdAtMs: ts, builder: b)
+        } else {
+            onReadyForClipFlush?()
         }
     }
 
@@ -504,6 +565,20 @@ final class BleManager: NSObject, ObservableObject {
             let challenge = msg.subdata(in: 1..<(1 + BleConstants.nonceLen))
             let counter = KeychainStore.nextCounter()
             let counterBe = BleCrypto.uint64ToBe(counter)
+            if cmd == BleConstants.msgCmdSetClip {
+                guard let builder = pendingClipPacketBuilder,
+                      let packet = builder(dKey, counterBe, challenge)
+                else {
+                    clearCommandState()
+                    onClipAckReceived?(false, "CLIP_BUILD_ERR")
+                    return
+                }
+                inflightChallenge = challenge
+                signedCommandSentAt = Date()
+                trace("TX CLIP cmd=0x25 counter=\(counter) len=\(packet.count)")
+                writeMessage(packet, to: cmdChar)
+                return
+            }
             let tag = BleCrypto.commandTag(deviceKey: dKey, cmd: cmd, counterBe: counterBe, challenge: challenge)
             var packet = Data([cmd])
             packet.append(counterBe)
@@ -524,10 +599,50 @@ final class BleManager: NSObject, ObservableObject {
                 onApCredsSyncFailed?(errText)
                 lastResult = "Could not sync Wi-Fi details"
                 lastError = "Phone rejected credential sync: \(errText)"
+            } else if failedCmd == BleConstants.msgCmdSetClip {
+                pendingClipPacketBuilder = nil
+                onClipAckReceived?(false, errText)
+                maybeFlushDeferredClip()
             } else {
                 lastError = "Phone rejected command: \(errText)"
                 lastResult = "Failed"
+                maybeFlushDeferredClip()
             }
+
+        case BleConstants.msgRspClipAck:
+            guard let expectedChallenge = inflightChallenge, msg.count >= 1 + BleConstants.nonceLen + 2 else {
+                return
+            }
+            let challenge = msg.subdata(in: 1..<(1 + BleConstants.nonceLen))
+            guard BleCrypto.constantTimeEquals(challenge, expectedChallenge) else {
+                clearCommandState()
+                onClipAckReceived?(false, "CHALLENGE_MISMATCH")
+                return
+            }
+            let ok = msg[1 + BleConstants.nonceLen] == 1
+            let sLen = Int(msg[2 + BleConstants.nonceLen])
+            let sEnd = min(msg.count, 3 + BleConstants.nonceLen + sLen)
+            let status = String(data: msg.subdata(in: (3 + BleConstants.nonceLen)..<sEnd), encoding: .utf8) ?? ""
+            inflightChallenge = nil
+            pendingClipPacketBuilder = nil
+            clearCommandState()
+            onClipAckReceived?(ok, status)
+            maybeFlushDeferredClip()
+
+        case BleConstants.msgEvtClip:
+            guard let dKey = deviceKey else { return }
+            let headerLen = 1 + 8 + 8 + BleCrypto.gcmNonceLen
+            let minLen = headerLen + BleCrypto.gcmTagLen
+            guard msg.count >= minLen else {
+                trace("RX EVT_CLIP too short: \(msg.count)")
+                return
+            }
+            var o = 1
+            let seq = BleCrypto.beToUInt64(msg.subdata(in: o..<(o + 8))); o += 8
+            let createdAtMs = BleCrypto.beToInt64(msg.subdata(in: o..<(o + 8))); o += 8
+            let gcmNonce = msg.subdata(in: o..<(o + BleCrypto.gcmNonceLen)); o += BleCrypto.gcmNonceLen
+            let ctAndTag = msg.subdata(in: o..<msg.count)
+            onClipEventReceived?(dKey, seq, createdAtMs, gcmNonce, ctAndTag)
 
         case BleConstants.msgRspApCreds:
             guard let dKey = deviceKey, let expectedChallenge = inflightChallenge else {
@@ -597,6 +712,7 @@ final class BleManager: NSObject, ObservableObject {
                 trace("RX AP_CREDS ok (payloadLen=\(msg.count), updated=\(changed))")
                 lastResult = changed ? "Wi-Fi details updated from phone" : "Wi-Fi details up to date"
                 lastError = "None"
+                maybeFlushDeferredClip()
             } catch {
                 trace("RX AP_CREDS decrypt/parse failed: \(error.localizedDescription)")
                 lastError = "Could not decrypt Wi-Fi details from phone"
@@ -655,6 +771,8 @@ final class BleManager: NSObject, ObservableObject {
             applyHotspotState(state, info: info, errCode: errCode, isEvent: false)
             if shouldSyncCredsWhenIdle && !isBusy && isConnected && isPaired {
                 requestApCreds()
+            } else {
+                maybeFlushDeferredClip()
             }
 
         case BleConstants.msgRspEvent:
@@ -761,11 +879,15 @@ final class BleManager: NSObject, ObservableObject {
             cancelTransitionFallback()
             hotspotLabel = "Helper stopped on phone"
             lastError = "Open Instant Hotspot on your phone and tap Start Helper"
+            onHelperStoppedChanged?(true)
         default:
             hotspotLabel = info.isEmpty ? "Unknown" : info
             if errCode != 0 {
                 lastError = "Error \(errCode): \(info)"
             }
+        }
+        if state != BleConstants.stateHelperStopped {
+            onHelperStoppedChanged?(false)
         }
         if errCode == 0 && state != BleConstants.stateHelperStopped {
             lastError = "None"

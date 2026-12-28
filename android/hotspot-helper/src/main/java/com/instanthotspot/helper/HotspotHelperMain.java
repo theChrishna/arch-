@@ -1,6 +1,8 @@
 package com.instanthotspot.helper;
 
 import android.content.AttributionSource;
+import android.content.ClipData;
+import android.content.ClipDescription;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -8,6 +10,7 @@ import android.os.IInterface;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.os.PersistableBundle;
 import android.os.Process;
 import android.os.RemoteException;
 
@@ -45,6 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class HotspotHelperMain {
     private static final String BINDER_DESC = "com.instanthotspot.helper.IHotspotHelper";
     private static final String LISTENER_DESC = "com.instanthotspot.helper.IHotspotStateListener";
+    private static final String CLIP_LISTENER_DESC = "com.instanthotspot.helper.IClipboardListener";
+    private static final String ICLIPBOARD_LISTENER_DESC = "android.content.IOnPrimaryClipChangedListener";
     private static final String PROVIDER_AUTHORITY = "com.instanthotspot.app.helperprovider";
     private static final String PROVIDER_METHOD_SEND_BINDER = "sendBinder";
     private static final String EXTRA_BINDER = "binder";
@@ -65,9 +70,14 @@ public final class HotspotHelperMain {
     private static final int TX_REGISTER_LISTENER = 6;
     private static final int TX_UNREGISTER_LISTENER = 7;
     private static final int TX_GET_AP_CONFIG = 8;
+    private static final int TX_GET_CLIP = 9;
+    private static final int TX_SET_CLIP = 10;
+    private static final int TX_REGISTER_CLIP_LISTENER = 11;
+    private static final int TX_UNREGISTER_CLIP_LISTENER = 12;
 
-    // State listener callback transaction code
+    // State / clipboard listener callback transaction codes
     private static final int TX_ON_STATE_CHANGED = 1;
+    private static final int TX_ON_CLIP_CHANGED = 1;
 
     // Verified from /apex/com.android.tethering/javalib/framework-tethering.jar
     private static final int TX_START_TETHERING = 4;
@@ -92,6 +102,9 @@ public final class HotspotHelperMain {
     private final HotspotHelperBinder helperBinder = new HotspotHelperBinder();
     private final IBinder externalToken = new Binder();
     private final CopyOnWriteArrayList<IBinder> stateListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<IBinder> clipListeners = new CopyOnWriteArrayList<>();
+    private volatile Object clipSystemProxy = null;
+    private volatile IBinder registeredClipboardBinder = null;
 
     private volatile boolean hasStates = false;
     private volatile String wifiIfacesCsv = "";
@@ -147,7 +160,7 @@ public final class HotspotHelperMain {
                 reply.writeString(BINDER_DESC);
                 return true;
             }
-            if (code < TX_PING || code > TX_GET_AP_CONFIG) {
+            if (code < TX_PING || code > TX_UNREGISTER_CLIP_LISTENER) {
                 return super.onTransact(code, data, reply, flags);
             }
 
@@ -164,6 +177,44 @@ public final class HotspotHelperMain {
                     reply.writeNoException();
                     reply.writeBundle(apBundle);
                 }
+                return true;
+            }
+
+            if (code == TX_GET_CLIP) {
+                Bundle clipBundle = readClipboardBundle();
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(clipBundle);
+                }
+                return true;
+            }
+
+            if (code == TX_SET_CLIP) {
+                String text = data.readString();
+                Bundle resBundle = writeClipboardText(text == null ? "" : text);
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(resBundle);
+                }
+                return true;
+            }
+
+            if (code == TX_REGISTER_CLIP_LISTENER) {
+                IBinder listener = data.readStrongBinder();
+                if (listener != null) {
+                    clipListeners.addIfAbsent(listener);
+                    ensureClipboardListenerRegistered();
+                }
+                if (reply != null) reply.writeNoException();
+                return true;
+            }
+
+            if (code == TX_UNREGISTER_CLIP_LISTENER) {
+                IBinder listener = data.readStrongBinder();
+                if (listener != null) {
+                    clipListeners.remove(listener);
+                }
+                if (reply != null) reply.writeNoException();
                 return true;
             }
 
@@ -592,6 +643,188 @@ public final class HotspotHelperMain {
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
             log("WARN: readSoftApConfigBundle failed: " + cause.getClass().getSimpleName());
+            out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+        return out;
+    }
+
+    // ---- Clipboard bridge (verified on S24 Android 17; never logs clipboard text) ----
+
+    private static IBinder getClipboardBinder() throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        return (IBinder) sm.getMethod("getService", String.class).invoke(null, "clipboard");
+    }
+
+    private static Object getClipboardService(IBinder cb) throws Exception {
+        return Class.forName("android.content.IClipboard$Stub")
+                .getMethod("asInterface", IBinder.class)
+                .invoke(null, cb);
+    }
+
+    private void ensureClipboardListenerRegistered() {
+        try {
+            IBinder current = registeredClipboardBinder;
+            if (current != null && current.isBinderAlive() && clipSystemProxy != null) {
+                return;
+            }
+            IBinder cb = getClipboardBinder();
+            if (cb == null) {
+                log("WARN: clipboard binder unavailable");
+                return;
+            }
+            Object ic = getClipboardService(cb);
+            Class<?> listenerCls = Class.forName(ICLIPBOARD_LISTENER_DESC);
+            final Binder listenerBinder = new Binder() {
+                { attachInterface(null, ICLIPBOARD_LISTENER_DESC); }
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                    if (code == INTERFACE_TRANSACTION) {
+                        reply.writeString(ICLIPBOARD_LISTENER_DESC);
+                        return true;
+                    }
+                    if (code == 1) {
+                        data.enforceInterface(ICLIPBOARD_LISTENER_DESC);
+                        broadcastClipChanged(System.currentTimeMillis());
+                        return true;
+                    }
+                    return super.onTransact(code, data, reply, flags);
+                }
+            };
+            InvocationHandler handler = (proxy, method, args) -> {
+                String name = method.getName();
+                if ("asBinder".equals(name)) return listenerBinder;
+                if ("equals".equals(name)) return proxy == args[0];
+                if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                if ("toString".equals(name)) return "HelperClipboardListener";
+                return null;
+            };
+            Object proxy = Proxy.newProxyInstance(
+                    listenerCls.getClassLoader(),
+                    new Class<?>[]{listenerCls, IInterface.class},
+                    handler
+            );
+            ic.getClass()
+                    .getMethod("addPrimaryClipChangedListener", listenerCls, String.class, String.class, int.class, int.class)
+                    .invoke(ic, proxy, CALLER_PKG, null, 0, 0);
+            this.clipSystemProxy = proxy;
+            this.registeredClipboardBinder = cb;
+            log("Registered IOnPrimaryClipChangedListener");
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: ensureClipboardListenerRegistered failed: " + cause.getClass().getSimpleName());
+        }
+    }
+
+    private void broadcastClipChanged(long observedAtMs) {
+        for (IBinder listener : clipListeners) {
+            if (!listener.isBinderAlive()) {
+                clipListeners.remove(listener);
+                continue;
+            }
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(CLIP_LISTENER_DESC);
+                data.writeLong(observedAtMs);
+                listener.transact(TX_ON_CLIP_CHANGED, data, null, IBinder.FLAG_ONEWAY);
+            } catch (Throwable t) {
+                clipListeners.remove(listener);
+            } finally {
+                data.recycle();
+            }
+        }
+    }
+
+    private Bundle readClipboardBundle() {
+        Bundle out = new Bundle();
+        try {
+            IBinder cb = getClipboardBinder();
+            if (cb == null) {
+                out.putString("error", "clipboard binder is null");
+                return out;
+            }
+            Object ic = getClipboardService(cb);
+            Class<?> cls = ic.getClass();
+            boolean has = (Boolean) cls.getMethod("hasPrimaryClip", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            if (!has) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasClip", false);
+                return out;
+            }
+            ClipDescription desc = (ClipDescription) cls.getMethod("getPrimaryClipDescription", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            boolean sensitive = false;
+            long timestampMs = 0L;
+            boolean hasPlainTextMime = false;
+            if (desc != null) {
+                timestampMs = desc.getTimestamp();
+                PersistableBundle ex = desc.getExtras();
+                if (ex != null && ex.getBoolean("android.content.extra.IS_SENSITIVE", false)) {
+                    sensitive = true;
+                }
+                for (int i = 0; i < desc.getMimeTypeCount(); i++) {
+                    String m = desc.getMimeType(i);
+                    if (ClipDescription.MIMETYPE_TEXT_PLAIN.equals(m) || ClipDescription.MIMETYPE_TEXT_HTML.equals(m)) {
+                        hasPlainTextMime = true;
+                        break;
+                    }
+                }
+            }
+            if (sensitive) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasClip", true);
+                out.putBoolean("sensitive", true);
+                out.putLong("timestampMs", timestampMs);
+                return out;
+            }
+            ClipData clip = (ClipData) cls.getMethod("getPrimaryClip", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            if (clip == null || clip.getItemCount() == 0) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasClip", false);
+                out.putBoolean("lockedOrEmpty", true);
+                return out;
+            }
+            CharSequence cs = clip.getItemAt(0).getText();
+            if (cs == null || !hasPlainTextMime) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasClip", true);
+                out.putBoolean("isText", false);
+                out.putLong("timestampMs", timestampMs);
+                return out;
+            }
+            // Never log clipboard contents.
+            out.putBoolean("ok", true);
+            out.putBoolean("hasClip", true);
+            out.putBoolean("isText", true);
+            out.putBoolean("sensitive", false);
+            out.putLong("timestampMs", timestampMs);
+            out.putString("text", cs.toString());
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: readClipboardBundle failed: " + cause.getClass().getSimpleName());
+            out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+        return out;
+    }
+
+    private Bundle writeClipboardText(String text) {
+        Bundle out = new Bundle();
+        try {
+            IBinder cb = getClipboardBinder();
+            if (cb == null) {
+                out.putString("error", "clipboard binder is null");
+                return out;
+            }
+            Object ic = getClipboardService(cb);
+            ClipData clip = ClipData.newPlainText("InstantHotspot", text);
+            ic.getClass()
+                    .getMethod("setPrimaryClip", ClipData.class, String.class, String.class, int.class, int.class)
+                    .invoke(ic, clip, CALLER_PKG, null, 0, 0);
+            out.putBoolean("ok", true);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: writeClipboardText failed: " + cause.getClass().getSimpleName());
             out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
         }
         return out;

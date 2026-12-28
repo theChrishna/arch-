@@ -7,6 +7,7 @@ package com.instanthotspot.protocol
 object HelperProtocol {
     const val BINDER_DESCRIPTOR = "com.instanthotspot.helper.IHotspotHelper"
     const val LISTENER_DESCRIPTOR = "com.instanthotspot.helper.IHotspotStateListener"
+    const val CLIP_LISTENER_DESCRIPTOR = "com.instanthotspot.helper.IClipboardListener"
     const val PROVIDER_AUTHORITY = "com.instanthotspot.app.helperprovider"
     const val PROVIDER_METHOD_SEND_BINDER = "sendBinder"
     const val EXTRA_BINDER = "binder"
@@ -23,8 +24,13 @@ object HelperProtocol {
     const val TX_REGISTER_LISTENER = 6
     const val TX_UNREGISTER_LISTENER = 7
     const val TX_GET_AP_CONFIG = 8
+    const val TX_GET_CLIP = 9
+    const val TX_SET_CLIP = 10
+    const val TX_REGISTER_CLIP_LISTENER = 11
+    const val TX_UNREGISTER_CLIP_LISTENER = 12
 
     const val TX_ON_STATE_CHANGED = 1
+    const val TX_ON_CLIP_CHANGED = 1
 
     const val SHELL_UID = 2000
 }

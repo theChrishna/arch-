@@ -25,6 +25,7 @@ swiftc \
   "$DIR/Sources/KeychainStore.swift" \
   "$DIR/Sources/WifiJoiner.swift" \
   "$DIR/Sources/BleManager.swift" \
+  "$DIR/Sources/ClipboardSyncManager.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"
 

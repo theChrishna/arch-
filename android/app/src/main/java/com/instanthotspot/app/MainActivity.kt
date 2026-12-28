@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -411,6 +412,37 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                     SelectionContainer {
                         StatusRow("BLE error", bleState.lastBleError)
                     }
+                }
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Clipboard sync",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val clipStatusText = when {
+                            !bleState.clipboardEnabled -> "Off"
+                            !state.helperRunning || bleState.clipboardPaused -> "Paused (helper stopped)"
+                            else -> bleState.clipboardStatus
+                        }
+                        Text(
+                            text = clipStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = bleState.clipboardEnabled,
+                        onCheckedChange = { enabled ->
+                            val intent = android.content.Intent(context, BleHotspotService::class.java)
+                                .setAction(BleHotspotService.ACTION_SET_CLIPBOARD_ENABLED)
+                                .putExtra(BleHotspotService.EXTRA_ENABLED, enabled)
+                            androidx.core.content.ContextCompat.startForegroundService(context, intent)
+                        },
+                    )
                 }
 
                 if (!blePermsGranted) {

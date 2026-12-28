@@ -35,13 +35,11 @@ val buildHelperDexJar by tasks.registering(Exec::class) {
     val outFile = dexOutputJar.get().asFile
     inputs.dir(classesDir)
     outputs.file(outFile)
+    executable = d8Bin.absolutePath
     doFirst {
         outFile.parentFile.mkdirs()
         if (outFile.exists()) outFile.delete()
-    }
-    commandLine(
-        buildList {
-            add(d8Bin.absolutePath)
+        args = buildList {
             add("--min-api")
             add("26")
             add("--lib")
@@ -52,10 +50,11 @@ val buildHelperDexJar by tasks.registering(Exec::class) {
                 classesDir.get().asFile.walkTopDown()
                     .filter { it.isFile && it.extension == "class" }
                     .map { it.absolutePath }
+                    .sorted()
                     .toList()
             )
         }
-    )
+    }
 }
 
 configurations {

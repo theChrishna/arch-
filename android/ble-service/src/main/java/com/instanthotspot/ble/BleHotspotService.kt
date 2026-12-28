@@ -70,6 +70,7 @@ import java.util.concurrent.atomic.AtomicLong
 class BleHotspotService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var pairingStore: BlePairingStore
+    private lateinit var clipboardSync: ClipboardSyncEngine
     private val helperClient = HelperClient()
 
     private var bluetoothManager: BluetoothManager? = null
@@ -95,7 +96,10 @@ class BleHotspotService : Service() {
         val payload: ByteArray,
         val msgType: Byte,
     )
-    private val notifyChannel = Channel<QueuedNotify>(capacity = Channel.UNLIMITED)
+    // Two-priority queues so hotspot/control frames ALWAYS go before clipboard frames.
+    private val controlNotifyChannel = Channel<QueuedNotify>(capacity = Channel.UNLIMITED)
+    private val clipNotifyChannel = Channel<QueuedNotify>(capacity = Channel.UNLIMITED)
+    private val notifySignal = Channel<Unit>(capacity = Channel.CONFLATED)
     @Volatile private var pendingNotifyAck: CompletableDeferred<Int>? = null
     private var notifyWorkerJob: Job? = null
 
@@ -126,6 +130,16 @@ class BleHotspotService : Service() {
         super.onCreate()
         activeInstance = this
         pairingStore = BlePairingStore(this)
+        clipboardSync = ClipboardSyncEngine(
+            context = this,
+            helperClient = helperClient,
+            onSendEncryptedClip = { payload ->
+                val dev = connectedDevice ?: return@ClipboardSyncEngine false
+                val rsp = charResponse ?: return@ClipboardSyncEngine false
+                enqueueClipMessage(dev, rsp, payload)
+                true
+            },
+        )
         BleStateBus.update {
             it.copy(
                 serviceRunning = true,
@@ -146,6 +160,9 @@ class BleHotspotService : Service() {
             ACTION_CANCEL_PAIRING -> cancelPairingMode("Pairing cancelled")
             ACTION_SUBMIT_CODE -> submitPairingCode(intent.getStringExtra(EXTRA_CODE).orEmpty())
             ACTION_UNPAIR -> unpairMac()
+            ACTION_SET_CLIPBOARD_ENABLED -> {
+                clipboardSync.setEnabled(intent.getBooleanExtra(EXTRA_ENABLED, true))
+            }
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
@@ -168,8 +185,11 @@ class BleHotspotService : Service() {
         unregisterBluetoothStateReceiver()
         stopBleStack()
         notifyWorkerJob?.cancel()
-        notifyChannel.close()
+        controlNotifyChannel.close()
+        clipNotifyChannel.close()
+        notifySignal.close()
         helperClient.unregisterStateListener()
+        helperClient.unregisterClipListener()
         scope.cancel()
         BleStateBus.update {
             it.copy(
@@ -302,7 +322,10 @@ class BleHotspotService : Service() {
 
     private fun registerBluetoothStateReceiver() {
         if (receiverRegistered) return
-        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
         ContextCompat.registerReceiver(
             this,
             bluetoothStateReceiver,
@@ -320,6 +343,15 @@ class BleHotspotService : Service() {
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) {
+                scope.launch {
+                    clipboardSync.onDeviceUnlocked(
+                        deviceKeyProvider = { pairingStore.readDeviceKey() },
+                        isConnected = { connectedDevice != null && charResponse != null },
+                    )
+                }
+                return
+            }
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
             when (state) {
@@ -422,16 +454,26 @@ class BleHotspotService : Service() {
     private fun clearPendingNotifications() {
         pendingNotifyAck?.cancel()
         pendingNotifyAck = null
-        while (notifyChannel.tryReceive().isSuccess) {
-            // Drain stale queued frames for the closed connection.
+        while (controlNotifyChannel.tryReceive().isSuccess) {
+            // Drain stale high-priority control frames for the closed connection.
+        }
+        while (clipNotifyChannel.tryReceive().isSuccess) {
+            // Drain stale low-priority clipboard frames for the closed connection.
         }
     }
 
     private fun startNotifyWorker() {
         if (notifyWorkerJob?.isActive == true) return
         notifyWorkerJob = scope.launch {
-            for (item in notifyChannel) {
-                sendSingleNotification(item)
+            while (true) {
+                // Hotspot commands/responses/events ALWAYS take priority over clipboard frames.
+                val next = controlNotifyChannel.tryReceive().getOrNull()
+                    ?: clipNotifyChannel.tryReceive().getOrNull()
+                if (next != null) {
+                    sendSingleNotification(next)
+                } else {
+                    notifySignal.receive()
+                }
             }
         }
     }
@@ -485,9 +527,22 @@ class BleHotspotService : Service() {
                         pushLiveEventIfConnected(snap)
                     }
                     Log.i(TAG, "HELPER registerStateListener ok=${reg.isSuccess} err=${reg.exceptionOrNull()?.message}")
+                    val clipReg = helperClient.registerClipListener(binder) { observedAtMs ->
+                        scope.launch {
+                            clipboardSync.onLocalClipChanged(
+                                observedAtMs = observedAtMs,
+                                deviceKeyProvider = { pairingStore.readDeviceKey() },
+                                isConnected = { connectedDevice != null && charResponse != null },
+                            )
+                        }
+                    }
+                    Log.i(TAG, "HELPER registerClipListener ok=${clipReg.isSuccess} err=${clipReg.exceptionOrNull()?.message}")
+                    clipboardSync.onHelperAvailabilityChanged(true)
                 } else {
                     Log.w(TAG, "HELPER binder became null")
                     helperClient.unregisterStateListener()
+                    helperClient.unregisterClipListener()
+                    clipboardSync.onHelperAvailabilityChanged(false)
                     pushCustomEventIfConnected(BleConstants.STATE_HELPER_STOPPED, "Helper stopped on phone")
                 }
             }
@@ -660,6 +715,15 @@ class BleHotspotService : Service() {
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
             }
+            if (descriptor.characteristic.uuid == BleConstants.CHAR_RESPONSE_UUID &&
+                value != null &&
+                value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            ) {
+                scope.launch {
+                    delay(600)
+                    clipboardSync.flushPendingIfConnected(pairingStore.readDeviceKey())
+                }
+            }
         }
 
         override fun onCharacteristicWriteRequest(
@@ -707,17 +771,36 @@ class BleHotspotService : Service() {
         characteristic: BluetoothGattCharacteristic,
         payload: ByteArray,
     ) {
+        enqueueWithPriority(device, characteristic, payload, highPriority = true)
+    }
+
+    private fun enqueueClipMessage(
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        payload: ByteArray,
+    ) {
+        enqueueWithPriority(device, characteristic, payload, highPriority = false)
+    }
+
+    private fun enqueueWithPriority(
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        payload: ByteArray,
+        highPriority: Boolean,
+    ) {
         val maxFrame = (currentMtu - 3).coerceIn(20, 180)
         val msgId = msgIdCounter.getAndIncrement()
         val msgType = payload[0]
         val frames = BleFraming.split(msgId, payload, maxFrame)
-        Log.i(TAG, "TX enqueue char=${characteristic.uuid} type=0x${"%02x".format(msgType)} payloadLen=${payload.size} frames=${frames.size} mtu=$currentMtu maxFrame=$maxFrame")
+        val target = if (highPriority) controlNotifyChannel else clipNotifyChannel
+        Log.i(TAG, "TX enqueue prio=${if (highPriority) "CTRL" else "CLIP"} type=0x${"%02x".format(msgType)} payloadLen=${payload.size} frames=${frames.size} mtu=$currentMtu maxFrame=$maxFrame")
         for (f in frames) {
-            val res = notifyChannel.trySend(QueuedNotify(device, characteristic, f, msgType))
+            val res = target.trySend(QueuedNotify(device, characteristic, f, msgType))
             if (!res.isSuccess) {
                 Log.w(TAG, "TX enqueue failed for type=0x${"%02x".format(msgType)}")
             }
         }
+        notifySignal.trySend(Unit)
     }
 
     // ---- Pairing (Commit-Then-Reveal P-256 ECDH) ----
@@ -971,6 +1054,12 @@ class BleHotspotService : Service() {
             return
         }
 
+        // Variable-length authenticated clipboard command (AES-256-GCM binds counter + challenge + ts).
+        if (cmd == BleConstants.MSG_CMD_SET_CLIP) {
+            handleSetClipCommand(device, rspChar, deviceKey, msg)
+            return
+        }
+
         // Fixed command allowlist ONLY: STATUS, ON, OFF, GET_AP_CREDS.
         if (cmd != BleConstants.MSG_CMD_STATUS &&
             cmd != BleConstants.MSG_CMD_ON &&
@@ -1158,6 +1247,67 @@ class BleHotspotService : Service() {
         enqueueMessage(device, rspChar, out)
     }
 
+    private suspend fun handleSetClipCommand(
+        device: BluetoothDevice,
+        rspChar: BluetoothGattCharacteristic,
+        deviceKey: ByteArray,
+        msg: ByteArray,
+    ) {
+        val minLen = 1 + 8 + BleConstants.NONCE_LEN + 8 + BleConstants.GCM_NONCE_LEN + BleConstants.GCM_TAG_LEN
+        if (msg.size < minLen) {
+            sendError(device, rspChar, "CLIP_BAD_LEN")
+            return
+        }
+        var o = 1
+        val counterBe = msg.copyOfRange(o, o + 8); o += 8
+        val counter = BleCrypto.bytesBeToLong(counterBe)
+        val challenge = msg.copyOfRange(o, o + BleConstants.NONCE_LEN); o += BleConstants.NONCE_LEN
+        val createdAtMs = BleCrypto.bytesBeToLong(msg, o); o += 8
+        val gcmNonce = msg.copyOfRange(o, o + BleConstants.GCM_NONCE_LEN); o += BleConstants.GCM_NONCE_LEN
+        val ctAndTag = msg.copyOfRange(o, msg.size)
+
+        val expectedChallenge = activeChallenge
+        val challengeValid = expectedChallenge != null &&
+            System.currentTimeMillis() <= activeChallengeExpiresAtMs &&
+            BleCrypto.constantTimeEquals(expectedChallenge, challenge)
+        activeChallenge = null
+        if (!challengeValid) {
+            sendError(device, rspChar, "BAD_CHALLENGE")
+            return
+        }
+        val lastCounter = pairingStore.getLastCounter()
+        if (counter <= lastCounter) {
+            sendError(device, rspChar, "REPLAY_COUNTER")
+            return
+        }
+        pairingStore.saveLastCounter(counter)
+
+        val res = clipboardSync.handleIncomingFromMac(
+            deviceKey = deviceKey,
+            counterBe = counterBe,
+            challenge = challenge,
+            createdAtMs = createdAtMs,
+            gcmNonce = gcmNonce,
+            ctAndTag = ctAndTag,
+        )
+        res.fold(
+            onSuccess = { status ->
+                val statusBytes = status.toByteArray(Charsets.UTF_8).take(32).toByteArray()
+                val out = ByteArray(1 + BleConstants.NONCE_LEN + 1 + 1 + statusBytes.size)
+                var p = 0
+                out[p++] = BleConstants.MSG_RSP_CLIP_ACK
+                System.arraycopy(challenge, 0, out, p, BleConstants.NONCE_LEN); p += BleConstants.NONCE_LEN
+                out[p++] = 1
+                out[p++] = statusBytes.size.toByte()
+                System.arraycopy(statusBytes, 0, out, p, statusBytes.size)
+                enqueueClipMessage(device, rspChar, out)
+            },
+            onFailure = { err ->
+                sendError(device, rspChar, err.message?.take(32) ?: "CLIP_ERR")
+            },
+        )
+    }
+
     companion object {
         private const val TAG = "IH_BLE"
         private const val CHANNEL_ID = "ih_ble_service"
@@ -1170,7 +1320,9 @@ class BleHotspotService : Service() {
         const val ACTION_CANCEL_PAIRING = "com.instanthotspot.ble.CANCEL_PAIRING"
         const val ACTION_SUBMIT_CODE = "com.instanthotspot.ble.SUBMIT_CODE"
         const val ACTION_UNPAIR = "com.instanthotspot.ble.UNPAIR"
+        const val ACTION_SET_CLIPBOARD_ENABLED = "com.instanthotspot.ble.SET_CLIPBOARD_ENABLED"
         const val EXTRA_CODE = "code"
+        const val EXTRA_ENABLED = "enabled"
 
         @Volatile var activeInstance: BleHotspotService? = null
 

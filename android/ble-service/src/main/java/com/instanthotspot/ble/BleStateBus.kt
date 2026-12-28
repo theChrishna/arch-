@@ -16,6 +16,9 @@ data class BleUiState(
     val pairingAttemptsLeft: Int = BleConstants.MAX_PAIR_ATTEMPTS,
     val lastBleMessage: String = "—",
     val lastBleError: String = "None",
+    val clipboardEnabled: Boolean = true,
+    val clipboardPaused: Boolean = false,
+    val clipboardStatus: String = "Idle",
 )
 
 object BleStateBus {

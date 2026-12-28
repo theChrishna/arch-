@@ -183,6 +183,14 @@ object BleCrypto {
             info = "IH-AP-CREDS-KEY-V1".toByteArray(Charsets.UTF_8),
         )
 
+    /** Separate AES-256-GCM key derived from the pairing key for clipboard sync. */
+    fun deriveClipKey(deviceKey: ByteArray): ByteArray =
+        hkdfSha256(
+            ikm = deviceKey,
+            salt = "IH-CLIP-SALT-V1".toByteArray(Charsets.UTF_8),
+            info = "IH-CLIP-KEY-V1".toByteArray(Charsets.UTF_8),
+        )
+
     /** Returns (12-byte fresh nonce, ciphertext+16-byte GCM tag). */
     fun encryptAesGcm(key: ByteArray, plaintext: ByteArray, aad: ByteArray): Pair<ByteArray, ByteArray> {
         val nonce = randomBytes(12)
@@ -191,6 +199,13 @@ object BleCrypto {
         cipher.updateAAD(aad)
         val ctAndTag = cipher.doFinal(plaintext)
         return nonce to ctAndTag
+    }
+
+    fun decryptAesGcm(key: ByteArray, nonce: ByteArray, ctAndTag: ByteArray, aad: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(ctAndTag)
     }
 
     fun longToBytesBe(v: Long): ByteArray = ByteBuffer.allocate(8).putLong(v).array()

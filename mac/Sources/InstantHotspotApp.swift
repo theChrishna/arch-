@@ -4,14 +4,17 @@ import SwiftUI
 struct InstantHotspotApp: App {
     @StateObject private var ble: BleManager
     @StateObject private var wifi: WifiJoiner
+    @StateObject private var clipboard: ClipboardSyncManager
     @StateObject private var loginItem = LaunchAtLogin()
 
     init() {
         let bleManager = BleManager()
         let wifiJoiner = WifiJoiner()
-        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner)
+        let clipManager = ClipboardSyncManager()
+        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager)
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
+        _clipboard = StateObject(wrappedValue: clipManager)
     }
 
     var body: some Scene {
@@ -183,6 +186,21 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Clipboard sync", isOn: $clipboard.isEnabled)
+                        .font(.caption)
+                    LabeledRow("Clipboard", clipboard.statusText)
+                        .font(.caption2)
+                        .foregroundColor(clipboard.helperStopped ? .orange : .secondary)
+                    if let note = clipboard.permissionNote {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
                     Toggle("Start at login", isOn: Binding(
                         get: { loginItem.isEnabled },
                         set: { loginItem.setEnabled($0) }
@@ -211,7 +229,10 @@ struct InstantHotspotApp: App {
             }
             .padding(12)
             .frame(width: 290)
-            .onAppear { loginItem.refresh() }
+            .onAppear {
+                loginItem.refresh()
+                clipboard.updatePermissionNote()
+            }
         } label: {
             Image(systemName: iconName)
         }
@@ -219,7 +240,7 @@ struct InstantHotspotApp: App {
     }
 
     @MainActor
-    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner) {
+    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager) {
         ble.onHotspotConfirmedOn = {
             if wifi.autoConnectEnabled {
                 wifi.joinHotspot()
@@ -243,6 +264,33 @@ struct InstantHotspotApp: App {
         }
         wifi.onAuthFailureNeedsSync = {
             ble.requestApCreds()
+        }
+
+        // Clipboard sync (lower priority than hotspot commands).
+        clipboard.isTransportConnected = { ble.isConnected && ble.isPaired }
+        clipboard.logTrace = { line in ble.logExternalTrace(line) }
+        clipboard.onSendClipRequested = { createdAtMs, builder in
+            ble.sendEncryptedClip(createdAtMs: createdAtMs) { deviceKey, counterBe, challenge in
+                builder(deviceKey, counterBe, challenge)
+            }
+        }
+        ble.onClipEventReceived = { deviceKey, seq, createdAtMs, gcmNonce, ctAndTag in
+            clipboard.handleIncomingFromPhone(
+                deviceKey: deviceKey,
+                seq: seq,
+                createdAtMs: createdAtMs,
+                gcmNonce: gcmNonce,
+                ctAndTag: ctAndTag
+            )
+        }
+        ble.onClipAckReceived = { ok, status in
+            clipboard.onOutgoingClipAck(ok: ok, status: status)
+        }
+        ble.onHelperStoppedChanged = { stopped in
+            clipboard.setHelperStopped(stopped)
+        }
+        ble.onReadyForClipFlush = {
+            clipboard.flushPendingIfReady()
         }
     }
 

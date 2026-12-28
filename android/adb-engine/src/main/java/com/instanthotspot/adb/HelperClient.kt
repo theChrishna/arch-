@@ -17,6 +17,15 @@ data class ApConfig(
     val securityType: Int,
 )
 
+data class ClipSnapshot(
+    val hasClip: Boolean,
+    val isText: Boolean,
+    val sensitive: Boolean,
+    val lockedOrEmpty: Boolean,
+    val timestampMs: Long,
+    val text: String,
+)
+
 /**
  * Sends fixed commands directly over Binder to the detached shell-level helper
  * and receives live tethering state updates over a Binder listener.
@@ -27,6 +36,8 @@ class HelperClient {
 
     private var activeListener: Binder? = null
     private var activeBinder: IBinder? = null
+    private var activeClipListener: Binder? = null
+    private var activeClipBinder: IBinder? = null
 
     private suspend fun transact(txCode: Int): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -161,6 +172,128 @@ class HelperClient {
                     passphrase = bundle.getString("passphrase").orEmpty(),
                     securityType = bundle.getInt("securityType", 0),
                 )
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    /** Registers for clipboard change notifications (passes only observedAtMs, never text). */
+    fun registerClipListener(
+        binder: IBinder,
+        onChanged: (observedAtMs: Long) -> Unit,
+    ): Result<Unit> = runCatching {
+        unregisterClipListener()
+        val listener = object : Binder() {
+            init {
+                attachInterface(null, HelperProtocol.CLIP_LISTENER_DESCRIPTOR)
+            }
+
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(HelperProtocol.CLIP_LISTENER_DESCRIPTOR)
+                    return true
+                }
+                if (code == HelperProtocol.TX_ON_CLIP_CHANGED) {
+                    data.enforceInterface(HelperProtocol.CLIP_LISTENER_DESCRIPTOR)
+                    val callerUid = getCallingUid()
+                    if (callerUid != HelperProtocol.SHELL_UID) {
+                        throw SecurityException("Rejected non-shell clip listener caller: $callerUid")
+                    }
+                    val observedAtMs = data.readLong()
+                    onChanged(observedAtMs)
+                    return true
+                }
+                return super.onTransact(code, data, reply, flags)
+            }
+        }
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+            data.writeStrongBinder(listener)
+            val ok = binder.transact(HelperProtocol.TX_REGISTER_CLIP_LISTENER, data, reply, 0)
+            if (!ok) error("Failed to register clipboard listener (restart helper)")
+            reply.readException()
+            activeClipListener = listener
+            activeClipBinder = binder
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    fun unregisterClipListener() {
+        val listener = activeClipListener ?: return
+        val binder = activeClipBinder
+        activeClipListener = null
+        activeClipBinder = null
+        if (binder == null || !binder.isBinderAlive) return
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+            data.writeStrongBinder(listener)
+            binder.transact(HelperProtocol.TX_UNREGISTER_CLIP_LISTENER, data, reply, 0)
+            reply.readException()
+        } catch (_: Throwable) {
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    /** Reads clipboard metadata and text via the helper. Never log the returned text. */
+    suspend fun getClip(): Result<ClipSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                val ok = binder.transact(HelperProtocol.TX_GET_CLIP, data, reply, 0)
+                if (!ok) error("Helper does not support clipboard read (restart helper)")
+                reply.readException()
+                val bundle = reply.readBundle(javaClass.classLoader)
+                    ?: error("Empty clipboard bundle")
+                if (!bundle.getBoolean("ok", false)) {
+                    error(bundle.getString("error") ?: "Failed to read clipboard")
+                }
+                ClipSnapshot(
+                    hasClip = bundle.getBoolean("hasClip", false),
+                    isText = bundle.getBoolean("isText", false),
+                    sensitive = bundle.getBoolean("sensitive", false),
+                    lockedOrEmpty = bundle.getBoolean("lockedOrEmpty", false),
+                    timestampMs = bundle.getLong("timestampMs", 0L),
+                    text = bundle.getString("text").orEmpty(),
+                )
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    /** Writes plain text to the clipboard via the helper. Never log the text. */
+    suspend fun setClip(text: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                data.writeString(text)
+                val ok = binder.transact(HelperProtocol.TX_SET_CLIP, data, reply, 0)
+                if (!ok) error("Helper does not support clipboard write (restart helper)")
+                reply.readException()
+                val bundle = reply.readBundle(javaClass.classLoader)
+                    ?: error("Empty clipboard write bundle")
+                if (!bundle.getBoolean("ok", false)) {
+                    error(bundle.getString("error") ?: "Failed to write clipboard")
+                }
             } finally {
                 data.recycle()
                 reply.recycle()

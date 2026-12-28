@@ -26,6 +26,7 @@ object BleConstants {
     const val MSG_CMD_ON: Byte = 0x22
     const val MSG_CMD_OFF: Byte = 0x23
     const val MSG_CMD_GET_AP_CREDS: Byte = 0x24
+    const val MSG_CMD_SET_CLIP: Byte = 0x25
 
     // Response messages
     const val MSG_RSP_CHALLENGE: Byte = 0x30
@@ -33,6 +34,17 @@ object BleConstants {
     const val MSG_RSP_ERROR: Byte = 0x32
     const val MSG_RSP_EVENT: Byte = 0x33
     const val MSG_RSP_AP_CREDS: Byte = 0x34
+    const val MSG_EVT_CLIP: Byte = 0x35
+    const val MSG_RSP_CLIP_ACK: Byte = 0x36
+
+    // Clipboard sync constants
+    const val CLIP_DIR_PHONE_TO_MAC: Byte = 0x01
+    const val CLIP_DIR_MAC_TO_PHONE: Byte = 0x02
+    const val CLIP_TTL_MS = 120_000L
+    const val MAX_CLIP_BYTES_BLE = 4096
+    const val MAX_FUTURE_SKEW_MS = 30_000L
+    const val GCM_NONCE_LEN = 12
+    const val GCM_TAG_LEN = 16
 
     // Wire hotspot states
     const val STATE_UNKNOWN: Byte = 0
