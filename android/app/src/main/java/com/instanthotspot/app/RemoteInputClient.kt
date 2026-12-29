@@ -324,6 +324,11 @@ class RemoteInputClient(context: Context) {
         sendEncrypted(host, port, byteArrayOf(OP_GESTURE, gestureId.toByte()))
     }
 
+    fun sendMultiGesture(host: String, port: Int, action: Int) {
+        Log.i(TAG, "Sending multi-gesture action=$action")
+        sendEncrypted(host, port, byteArrayOf(OP_MULTI_GESTURE, action.toByte()))
+    }
+
     private fun sendEncrypted(
         host: String,
         port: Int,
@@ -491,6 +496,7 @@ class RemoteInputClient(context: Context) {
         private const val OP_PING: Byte = 0x06
         private const val OP_GESTURE: Byte = 0x07
         private const val OP_WARNING: Byte = 0x08
+        private const val OP_MULTI_GESTURE: Byte = 0x09
 
         private const val WARN_NONE = 0x00
         private const val WARN_NO_TEXT_FIELD = 0x01
@@ -507,6 +513,9 @@ class RemoteInputClient(context: Context) {
         const val GESTURE_SWIPE_RIGHT = 0x04
         const val GESTURE_PINCH_OUT = 0x05
         const val GESTURE_PINCH_IN = 0x06
+
+        const val MULTI_GESTURE_SPREAD = 0x01
+        const val MULTI_GESTURE_PINCH = 0x02
 
         // Standard macOS virtual key codes (Carbon kVK_*)
         const val KEY_A = 0

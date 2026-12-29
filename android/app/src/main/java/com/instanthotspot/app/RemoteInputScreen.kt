@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,7 +77,9 @@ fun RemoteInputScreen(onBack: () -> Unit) {
     var textToSend by remember { mutableStateOf("") }
     var sensitivity by remember { mutableStateOf(client.loadSensitivity()) }
     var showSpeedSlider by remember { mutableStateOf(false) }
+    var multiPinchEnabled by remember { mutableStateOf(MultiPinchGestureDetector.loadEnabled(context)) }
     val latestSensitivity by rememberUpdatedState(sensitivity)
+    val latestMultiPinchEnabled by rememberUpdatedState(multiPinchEnabled)
     val latestText by rememberUpdatedState(textToSend)
     val scope = rememberCoroutineScope()
 
@@ -237,10 +240,32 @@ fun RemoteInputScreen(onBack: () -> Unit) {
             }
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "3/4-finger spread & pinch (Desktop / Apps)",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = multiPinchEnabled,
+                onCheckedChange = { enabled ->
+                    multiPinchEnabled = enabled
+                    MultiPinchGestureDetector.saveEnabled(context, enabled)
+                },
+            )
+        }
+
         // Trackpad surface:
         // - 1 finger: move / tap left-click / double-tap-and-hold to drag
         // - 2 fingers: drag scroll / tap right-click / pinch zoom (⌘=/⌘-)
         // - 3 or 4 fingers: swipe up/down/left/right (Mission Control, App Exposé, Spaces)
+        //   + optional spread/pinch (Show Desktop / restore windows or Apps in Spotlight)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -256,6 +281,10 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                     val swipeThresholdPx = 48.dp.toPx()
                     val pinchStepPx = 28.dp.toPx()
                     val multiCooldownMs = 280L
+                    val multiPinchDetector = MultiPinchGestureDetector(
+                        spreadThresholdPx = 30.dp.toPx(),
+                        swipeVetoPx = 22.dp.toPx(),
+                    )
                     var lastSingleTapUpMs = 0L
                     var lastMultiGestureMs = 0L
 
@@ -353,6 +382,15 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                                     // Track per-pointer deltas by PointerId so a 4th finger landing or
                                     // lifting unevenly NEVER teleports the centroid in the opposite direction.
                                     val currMap = active.associate { it.id to it.position }
+                                    val now = System.currentTimeMillis()
+                                    if (!multiFired && latestMultiPinchEnabled && now - lastMultiGestureMs >= multiCooldownMs) {
+                                        val multiPinchAction = multiPinchDetector.onMultiPointerFrame(currMap)
+                                        if (multiPinchAction != null) {
+                                            client.sendMultiGesture(host, currentPort(), multiPinchAction)
+                                            lastMultiGestureMs = now
+                                            multiFired = true
+                                        }
+                                    }
                                     if (!multiFired && currMap.size == prevMultiPositions.size) {
                                         var sumDx = 0f
                                         var sumDy = 0f
@@ -366,7 +404,6 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                                         if (matched >= 3) {
                                             multiDeltaX += sumDx / matched
                                             multiDeltaY += sumDy / matched
-                                            val now = System.currentTimeMillis()
                                             if (now - lastMultiGestureMs >= multiCooldownMs &&
                                                 hypot(multiDeltaX, multiDeltaY) >= swipeThresholdPx
                                             ) {
@@ -388,6 +425,7 @@ fun RemoteInputScreen(onBack: () -> Unit) {
                                 }
                             } while (event.changes.any { it.pressed })
                         } finally {
+                            multiPinchDetector.reset()
                             if (isDragging) {
                                 client.sendClick(
                                     host,
@@ -425,7 +463,11 @@ fun RemoteInputScreen(onBack: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "1 finger: move · tap click · double-tap & hold drag\n2 fingers: scroll · tap right-click · pinch zoom\n3 or 4 fingers: Mission Control · App Exposé · Spaces",
+                text = if (multiPinchEnabled) {
+                    "1 finger: move · tap click · double-tap & hold drag\n2 fingers: scroll · tap right-click · pinch zoom\n3 or 4 fingers: swipes · spread Desktop · pinch Apps"
+                } else {
+                    "1 finger: move · tap click · double-tap & hold drag\n2 fingers: scroll · tap right-click · pinch zoom\n3 or 4 fingers: Mission Control · App Exposé · Spaces"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -78,8 +78,11 @@ final class RemoteInputServer: NSObject, ObservableObject {
 
     var deviceKeyProvider: (() -> Data?)?
     var allDeviceKeysProvider: (() -> [(id: String, key: Data)])?
-    var logTrace: ((String) -> Void)?
+    var logTrace: ((String) -> Void)? {
+        didSet { multiPinch.logTrace = logTrace }
+    }
     var gestureMap: [RemoteGesture: RemoteGestureAction] = RemoteGestureAction.defaultMap
+    let multiPinch = MultiPinchGestureHandler()
 
     private var listener: NWListener?
     private var netService: NetService?
@@ -98,6 +101,9 @@ final class RemoteInputServer: NSObject, ObservableObject {
         let saved = UserDefaults.standard.bool(forKey: Self.enabledKey)
         self.isEnabled = saved
         super.init()
+        multiPinch.fallbackShowDesktopKey = { [weak self] in
+            self?.postKeyCombo(keyCode: 103, flags: [])
+        }
         refreshAccessibility()
         refreshLocalAddress()
         if saved {
@@ -419,6 +425,10 @@ final class RemoteInputServer: NSObject, ObservableObject {
                   let gesture = RemoteGesture(rawValue: data[data.startIndex + 1]) else { return }
             performGesture(gesture)
 
+        case MultiPinchGestureHandler.opCode: // MULTI_GESTURE [action(1): 1=spread, 2=pinch]
+            guard data.count == 2 else { return }
+            multiPinch.handle(actionByte: data[data.startIndex + 1])
+
         default:
             break
         }
@@ -513,6 +523,7 @@ final class RemoteInputServer: NSObject, ObservableObject {
 
     private func performGesture(_ gesture: RemoteGesture) {
         logTrace?("INPUT gesture: \(gesture)")
+        multiPinch.noteUserAction(reason: "swipe gesture")
         guard let action = gestureMap[gesture] else { return }
         switch action {
         case .keyCombo(let keyCode, let flags):
@@ -606,6 +617,9 @@ final class RemoteInputServer: NSObject, ObservableObject {
 
     private func clickMouse(button: UInt8, action: UInt8) {
         logTrace?("INPUT click: btn=\(button) action=\(action)")
+        if action == 0 || action == 1 {
+            multiPinch.noteUserAction(reason: "remote click")
+        }
         let pos = CGEvent(source: nil)?.location ?? .zero
         let cgButton: CGMouseButton = (button == 1) ? .right : .left
         let downType: CGEventType = (button == 1) ? .rightMouseDown : .leftMouseDown

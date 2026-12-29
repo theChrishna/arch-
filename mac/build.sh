@@ -29,6 +29,7 @@ swiftc \
   "$DIR/Sources/BleManager.swift" \
   "$DIR/Sources/ClipboardSyncManager.swift" \
   "$DIR/Sources/UniversalClipboardHub.swift" \
+  "$DIR/Sources/MultiPinchGestureHandler.swift" \
   "$DIR/Sources/RemoteInputServer.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"

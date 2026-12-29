@@ -277,6 +277,7 @@ struct InstantHotspotApp: App {
                     Toggle("Remote trackpad & keyboard", isOn: $remoteInput.isEnabled)
                         .font(.caption)
                     if remoteInput.isEnabled {
+                        MultiPinchToggleRow(handler: remoteInput.multiPinch)
                         LabeledRow("Input", remoteInput.statusText)
                             .font(.caption2)
                             .foregroundColor(remoteInput.accessibilityGranted ? .secondary : .orange)
@@ -427,6 +428,16 @@ struct InstantHotspotApp: App {
         if wifi.joinStatus == "Connected" { return "wifi" }
         if ble.hotspotLabel.hasPrefix("ON") { return "personalhotspot" }
         return "personalhotspot.circle"
+    }
+}
+
+@MainActor
+private struct MultiPinchToggleRow: View {
+    @ObservedObject var handler: MultiPinchGestureHandler
+
+    var body: some View {
+        Toggle("3/4-finger spread & pinch (Desktop / Apps)", isOn: $handler.isEnabled)
+            .font(.caption2)
     }
 }
 
