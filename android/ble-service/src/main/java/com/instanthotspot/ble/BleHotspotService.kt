@@ -71,6 +71,7 @@ class BleHotspotService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var pairingStore: BlePairingStore
     private lateinit var clipboardSync: ClipboardSyncEngine
+    private lateinit var universalClipboard: UniversalClipboardClient
     private val helperClient = HelperClient()
 
     private var bluetoothManager: BluetoothManager? = null
@@ -140,6 +141,20 @@ class BleHotspotService : Service() {
                 true
             },
         )
+        universalClipboard = UniversalClipboardClient(
+            context = this,
+            helperClient = helperClient,
+            pairingStore = pairingStore,
+            isEnabled = { clipboardSync.isEnabled() },
+            isHelperAlive = { HelperBinderHolder.getAliveBinder() != null },
+            onStatusUpdate = { status ->
+                BleStateBus.update { it.copy(clipboardStatus = status) }
+            },
+        )
+        clipboardSync.onSendOverLan = { kind, mime, createdAtMs, bytes ->
+            universalClipboard.pushLocalClip(kind, mime, createdAtMs, bytes)
+        }
+        universalClipboard.start()
         BleStateBus.update {
             it.copy(
                 serviceRunning = true,
@@ -190,6 +205,7 @@ class BleHotspotService : Service() {
         notifySignal.close()
         helperClient.unregisterStateListener()
         helperClient.unregisterClipListener()
+        universalClipboard.stop()
         scope.cancel()
         BleStateBus.update {
             it.copy(
@@ -1311,6 +1327,7 @@ class BleHotspotService : Service() {
             .putInt("mac_port", port)
             .apply()
         BleStateBus.update { it.copy(macEndpointHost = host, macEndpointPort = port) }
+        universalClipboard.updateMacHost(host)
         Log.i(TAG, "RX MAC_ENDPOINT ok -> $host:$port")
         sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_UNKNOWN, 0, challenge, "$host:$port")
     }

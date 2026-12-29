@@ -5,6 +5,7 @@ struct InstantHotspotApp: App {
     @StateObject private var ble: BleManager
     @StateObject private var wifi: WifiJoiner
     @StateObject private var clipboard: ClipboardSyncManager
+    @StateObject private var uclipHub: UniversalClipboardHub
     @StateObject private var remoteInput: RemoteInputServer
     @StateObject private var loginItem = LaunchAtLogin()
 
@@ -12,11 +13,13 @@ struct InstantHotspotApp: App {
         let bleManager = BleManager()
         let wifiJoiner = WifiJoiner()
         let clipManager = ClipboardSyncManager()
+        let hub = UniversalClipboardHub()
         let inputServer = RemoteInputServer()
-        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager, remoteInput: inputServer)
+        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager, uclipHub: hub, remoteInput: inputServer)
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
         _clipboard = StateObject(wrappedValue: clipManager)
+        _uclipHub = StateObject(wrappedValue: hub)
         _remoteInput = StateObject(wrappedValue: inputServer)
     }
 
@@ -247,9 +250,18 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Toggle("Clipboard sync", isOn: $clipboard.isEnabled)
-                        .font(.caption)
-                    LabeledRow("Clipboard", clipboard.statusText)
+                    Toggle("Clipboard sync (text & images)", isOn: Binding(
+                        get: { clipboard.isEnabled },
+                        set: { enabled in
+                            clipboard.isEnabled = enabled
+                            uclipHub.isEnabled = enabled
+                        }
+                    ))
+                    .font(.caption)
+                    LabeledRow("Mesh hub", uclipHub.statusText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    LabeledRow("BLE fallback", clipboard.statusText)
                         .font(.caption2)
                         .foregroundColor(clipboard.helperStopped ? .orange : .secondary)
                     if let note = clipboard.permissionNote {
@@ -332,7 +344,10 @@ struct InstantHotspotApp: App {
     }
 
     @MainActor
-    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager, remoteInput: RemoteInputServer) {
+    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager, uclipHub: UniversalClipboardHub, remoteInput: RemoteInputServer) {
+        uclipHub.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
+        uclipHub.onPasteboardWritten = { clipboard.noteExternalPasteboardWrite() }
+        uclipHub.logTrace = { line in ble.logExternalTrace(line) }
         remoteInput.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         remoteInput.deviceKeyProvider = { KeychainStore.loadDeviceKey() }
         remoteInput.logTrace = { line in ble.logExternalTrace(line) }
@@ -364,8 +379,13 @@ struct InstantHotspotApp: App {
             ble.requestApCreds()
         }
 
-        // Clipboard sync (lower priority than hotspot commands).
-        clipboard.isTransportConnected = { ble.isConnected && ble.isPaired }
+        // Clipboard sync (lower priority than hotspot commands; BLE skips when TCP hub already covers active device).
+        clipboard.isHandledByHub = {
+            uclipHub.hasConnectedDevice(id: ble.activeDeviceId) || uclipHub.hasAnyConnectedClient()
+        }
+        clipboard.isTransportConnected = {
+            ble.isConnected && ble.isPaired && !uclipHub.hasAnyConnectedClient()
+        }
         clipboard.logTrace = { line in ble.logExternalTrace(line) }
         clipboard.onSendClipRequested = { createdAtMs, builder in
             ble.sendEncryptedClip(createdAtMs: createdAtMs) { deviceKey, counterBe, challenge in

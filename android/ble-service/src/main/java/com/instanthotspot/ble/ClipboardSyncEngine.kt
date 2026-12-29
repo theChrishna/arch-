@@ -24,6 +24,9 @@ class ClipboardSyncEngine(
     @Volatile private var enabled: Boolean = prefs.getBoolean(KEY_ENABLED, true)
     @Volatile private var helperAlive: Boolean = false
 
+    /** Optional high-bandwidth LAN/Wi-Fi TCP hub sender for all-device text + image sync. */
+    var onSendOverLan: ((kind: Byte, mime: String, createdAtMs: Long, bytes: ByteArray) -> Boolean)? = null
+
     // Pending outbound clip (RAM only — NEVER written to disk).
     private var pendingBytes: ByteArray? = null
     private var pendingCreatedAtMs: Long = 0L
@@ -235,28 +238,90 @@ class ClipboardSyncEngine(
         // Clear any locked-change marker now that we read successfully.
         synchronized(lock) { pendingLockedObservedAtMs = 0L }
 
-        if (!snap.hasClip || !snap.isText) return
+        if (!snap.hasClip) return
         if (snap.sensitive) {
             Log.i(TAG, "CLIP skipped (sensitive)")
             publishStatus("Skipped sensitive clip")
             return
         }
 
+        // Handle image clipboard sync via the encrypted TCP hub (images are too large for BLE).
+        if (!snap.isText) {
+            if (!snap.isImage) {
+                Log.i(TAG, "CLIP copy detected non-text/non-image -> skipped")
+                return
+            }
+            Log.i(TAG, "CLIP image copy detected mime=${snap.mime} ts=${snap.timestampMs} fallbackTs=$fallbackCopyTimeMs")
+            val lanSender = onSendOverLan ?: return
+            val copyTimeMs = if (snap.timestampMs > 0L) snap.timestampMs else fallbackCopyTimeMs
+            val now = System.currentTimeMillis()
+            if (now - copyTimeMs > BleConstants.CLIP_TTL_MS) {
+                Log.i(TAG, "CLIP image dropped: expired ageMs=${now - copyTimeMs}")
+                return
+            }
+            val imgRes = helperClient.getClipImage()
+            val img = imgRes.getOrElse { err ->
+                Log.w(TAG, "CLIP image read failed: ${err.message}")
+                publishStatus("Image read failed (restart helper?)")
+                return
+            } ?: run {
+                Log.i(TAG, "CLIP image read returned null")
+                return
+            }
+            Log.i(TAG, "CLIP image bytes read=${img.bytes.size} mime=${img.mime}")
+            try {
+                val sent = lanSender(UniversalClipboardClient.KIND_IMAGE, img.mime, copyTimeMs, img.bytes)
+                if (sent) {
+                    synchronized(lock) {
+                        lastKnownCreatedAtMs = copyTimeMs
+                        lastKnownOrigin = ORIGIN_PHONE
+                    }
+                    publishStatus("Sent image (${img.bytes.size / 1024} KB) to all")
+                    Log.i(TAG, "CLIP image handed to LAN mime=${img.mime} len=${img.bytes.size}")
+                } else {
+                    publishStatus("Image needs Wi-Fi/hotspot to sync")
+                    Log.i(TAG, "CLIP image dropped: LAN hub not connected")
+                }
+            } finally {
+                img.bytes.fill(0)
+            }
+            return
+        }
+
         val bytes = snap.text.toByteArray(Charsets.UTF_8)
         try {
             if (bytes.isEmpty()) return
-            if (bytes.size > BleConstants.MAX_CLIP_BYTES_BLE) {
-                Log.i(TAG, "CLIP skipped (too large: ${bytes.size} > ${BleConstants.MAX_CLIP_BYTES_BLE})")
-                publishStatus("Skipped (>${BleConstants.MAX_CLIP_BYTES_BLE / 1024} KB)")
-                return
-            }
-
             // Use Android's real copy timestamp when present, otherwise the original callback time
             // (never the later unlock read time).
             val copyTimeMs = if (snap.timestampMs > 0L) snap.timestampMs else fallbackCopyTimeMs
             val now = System.currentTimeMillis()
             if (now - copyTimeMs > BleConstants.CLIP_TTL_MS) {
                 Log.i(TAG, "CLIP skipped (expired before read, ageMs=${now - copyTimeMs})")
+                return
+            }
+
+            // Prefer encrypted TCP hub for text too (reaches ALL paired devices simultaneously + supports up to 64 KB).
+            if (bytes.size <= com.instanthotspot.protocol.HelperProtocol.MAX_CLIP_TEXT_BYTES_LAN) {
+                val sentLan = onSendOverLan?.invoke(
+                    UniversalClipboardClient.KIND_TEXT,
+                    "text/plain",
+                    copyTimeMs,
+                    bytes,
+                ) ?: false
+                if (sentLan) {
+                    synchronized(lock) {
+                        lastKnownCreatedAtMs = copyTimeMs
+                        lastKnownOrigin = ORIGIN_PHONE
+                        clearPendingLocked()
+                    }
+                    Log.i(TAG, "CLIP text sent over LAN len=${bytes.size}")
+                    return
+                }
+            }
+
+            if (bytes.size > BleConstants.MAX_CLIP_BYTES_BLE) {
+                Log.i(TAG, "CLIP skipped (too large for BLE: ${bytes.size} > ${BleConstants.MAX_CLIP_BYTES_BLE})")
+                publishStatus("Skipped (>${BleConstants.MAX_CLIP_BYTES_BLE / 1024} KB)")
                 return
             }
 

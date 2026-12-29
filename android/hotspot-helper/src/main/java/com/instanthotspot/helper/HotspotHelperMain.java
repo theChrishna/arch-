@@ -3,16 +3,25 @@ package com.instanthotspot.helper;
 import android.content.AttributionSource;
 import android.content.ClipData;
 import android.content.ClipDescription;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.Parcelable;
 import android.os.PersistableBundle;
 import android.os.Process;
 import android.os.RemoteException;
+import android.provider.MediaStore;
+
+import java.io.InputStream;
+import java.io.OutputStream;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -74,6 +83,10 @@ public final class HotspotHelperMain {
     private static final int TX_SET_CLIP = 10;
     private static final int TX_REGISTER_CLIP_LISTENER = 11;
     private static final int TX_UNREGISTER_CLIP_LISTENER = 12;
+    private static final int TX_GET_CLIP_IMAGE = 13;
+    private static final int TX_SET_CLIP_IMAGE = 14;
+    private static final int MAX_CLIP_IMAGE_BYTES = 8 * 1024 * 1024;
+    private volatile Uri lastWrittenImageUri = null;
 
     // State / clipboard listener callback transaction codes
     private static final int TX_ON_STATE_CHANGED = 1;
@@ -105,6 +118,7 @@ public final class HotspotHelperMain {
     private final CopyOnWriteArrayList<IBinder> clipListeners = new CopyOnWriteArrayList<>();
     private volatile Object clipSystemProxy = null;
     private volatile IBinder registeredClipboardBinder = null;
+    private volatile Context cachedShellContext = null;
 
     private volatile boolean hasStates = false;
     private volatile String wifiIfacesCsv = "";
@@ -145,8 +159,30 @@ public final class HotspotHelperMain {
 
     private static Object getActivityManagerService() throws Exception {
         Class<?> am = Class.forName("android.app.ActivityManager");
-        Method getService = am.getMethod("getService");
-        return getService.invoke(null);
+        return am.getMethod("getService").invoke(null);
+    }
+
+    private static AttributionSource shellAttributionSource() {
+        return new AttributionSource.Builder(Process.myUid())
+                .setPackageName(CALLER_PKG)
+                .build();
+    }
+
+    private static Object acquireProviderExternal(Object am, String authority, IBinder token) throws Exception {
+        Object holder = am.getClass()
+                .getMethod("getContentProviderExternal", String.class, int.class, IBinder.class, String.class)
+                .invoke(am, authority, 0, token, "*ih*");
+        if (holder == null) return null;
+        return holder.getClass().getField("provider").get(holder);
+    }
+
+    private static void releaseProviderExternal(Object am, String authority, IBinder token) {
+        if (am == null || authority == null || token == null) return;
+        try {
+            am.getClass()
+                    .getMethod("removeContentProviderExternalAsUser", String.class, IBinder.class, int.class)
+                    .invoke(am, authority, token, 0);
+        } catch (Throwable ignored) {}
     }
 
     private final class HotspotHelperBinder extends Binder {
@@ -160,7 +196,7 @@ public final class HotspotHelperMain {
                 reply.writeString(BINDER_DESC);
                 return true;
             }
-            if (code < TX_PING || code > TX_UNREGISTER_CLIP_LISTENER) {
+            if (code < TX_PING || code > TX_SET_CLIP_IMAGE) {
                 return super.onTransact(code, data, reply, flags);
             }
 
@@ -215,6 +251,27 @@ public final class HotspotHelperMain {
                     clipListeners.remove(listener);
                 }
                 if (reply != null) reply.writeNoException();
+                return true;
+            }
+
+            if (code == TX_GET_CLIP_IMAGE) {
+                Bundle imgBundle = readClipboardImageBundle();
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(imgBundle);
+                }
+                return true;
+            }
+
+            if (code == TX_SET_CLIP_IMAGE) {
+                String mime = data.readString();
+                String label = data.readString();
+                ParcelFileDescriptor readFd = data.readFileDescriptor();
+                Bundle resBundle = writeClipboardImageFromFd(mime, label, readFd);
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(resBundle);
+                }
                 return true;
             }
 
@@ -787,9 +844,26 @@ public final class HotspotHelperMain {
             }
             CharSequence cs = clip.getItemAt(0).getText();
             if (cs == null || !hasPlainTextMime) {
+                boolean hasImage = false;
+                String imageMime = null;
+                if (desc != null) {
+                    for (int i = 0; i < desc.getMimeTypeCount(); i++) {
+                        String m = desc.getMimeType(i);
+                        if (isAllowedImageMime(m)) {
+                            hasImage = true;
+                            imageMime = m;
+                            break;
+                        }
+                    }
+                }
+                if (!hasImage && clip.getItemAt(0).getUri() != null) {
+                    hasImage = true;
+                }
                 out.putBoolean("ok", true);
                 out.putBoolean("hasClip", true);
                 out.putBoolean("isText", false);
+                out.putBoolean("isImage", hasImage);
+                if (imageMime != null) out.putString("mime", imageMime);
                 out.putLong("timestampMs", timestampMs);
                 return out;
             }
@@ -804,6 +878,323 @@ public final class HotspotHelperMain {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
             log("WARN: readClipboardBundle failed: " + cause.getClass().getSimpleName());
             out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        }
+        return out;
+    }
+
+    private static boolean isAllowedImageMime(String m) {
+        return "image/png".equals(m) || "image/jpeg".equals(m) || "image/webp".equals(m);
+    }
+
+    private static String extensionForMime(String m) {
+        if ("image/jpeg".equals(m)) return ".jpg";
+        if ("image/webp".equals(m)) return ".webp";
+        return ".png";
+    }
+
+    private void initShellContext() {
+        try {
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Object at = atClass.getMethod("currentActivityThread").invoke(null);
+            if (at == null) {
+                at = atClass.getMethod("systemMain").invoke(null);
+            }
+            cachedShellContext = (Context) atClass.getMethod("getSystemContext").invoke(at);
+            log("Cached shell Context");
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: initShellContext failed: " + cause.getClass().getSimpleName());
+        }
+    }
+
+    private Context getSystemShellContext() throws Exception {
+        Context ctx = cachedShellContext;
+        if (ctx != null) return ctx;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final Context[] holder = new Context[1];
+        final Exception[] err = new Exception[1];
+        new android.os.Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                initShellContext();
+                holder[0] = cachedShellContext;
+            } catch (Exception e) {
+                err[0] = e;
+            } finally {
+                latch.countDown();
+            }
+        });
+        latch.await(5, TimeUnit.SECONDS);
+        if (err[0] != null) throw err[0];
+        if (holder[0] == null) throw new IllegalStateException("shell Context unavailable");
+        return holder[0];
+    }
+
+    /**
+     * Streams the current clipboard image (content:// URI) over a Binder pipe FD so
+     * multi-megabyte screenshots and photos never hit the 1 MB Binder limit.
+     * Uses IActivityManager.getContentProviderExternal + AttributionSource("com.android.shell", uid=2000)
+     * because ContentResolver fails inside app_process with "calling package android does not match uid 2000".
+     * Never logs image bytes, source filenames, or URIs.
+     */
+    private Bundle readClipboardImageBundle() {
+        Bundle out = new Bundle();
+        Object am = null;
+        String authority = null;
+        Binder token = null;
+        boolean providerAcquired = false;
+        try {
+            IBinder cb = getClipboardBinder();
+            if (cb == null) {
+                out.putString("error", "clipboard binder is null");
+                return out;
+            }
+            Object ic = getClipboardService(cb);
+            Class<?> cls = ic.getClass();
+            boolean has = (Boolean) cls.getMethod("hasPrimaryClip", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            if (!has) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasImage", false);
+                return out;
+            }
+            ClipDescription desc = (ClipDescription) cls.getMethod("getPrimaryClipDescription", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            long timestampMs = desc != null ? desc.getTimestamp() : 0L;
+            if (desc != null) {
+                PersistableBundle ex = desc.getExtras();
+                if (ex != null && ex.getBoolean("android.content.extra.IS_SENSITIVE", false)) {
+                    out.putBoolean("ok", true);
+                    out.putBoolean("hasImage", false);
+                    out.putBoolean("sensitive", true);
+                    return out;
+                }
+            }
+            ClipData clip = (ClipData) cls.getMethod("getPrimaryClip", String.class, String.class, int.class, int.class)
+                    .invoke(ic, CALLER_PKG, null, 0, 0);
+            if (clip == null || clip.getItemCount() == 0) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasImage", false);
+                out.putBoolean("lockedOrEmpty", true);
+                return out;
+            }
+            Uri uri = clip.getItemAt(0).getUri();
+            if (uri == null || !"content".equals(uri.getScheme())) {
+                out.putBoolean("ok", true);
+                out.putBoolean("hasImage", false);
+                return out;
+            }
+            authority = uri.getAuthority();
+            if (authority == null || authority.isEmpty()) {
+                out.putString("error", "missing content authority");
+                return out;
+            }
+
+            am = getActivityManagerService();
+            token = new Binder();
+            Object icp = acquireProviderExternal(am, authority, token);
+            if (icp == null) {
+                out.putString("error", "provider unavailable for auth=" + authority);
+                log("WARN: readClipboardImage provider null auth=" + authority);
+                return out;
+            }
+            providerAcquired = true;
+            AttributionSource attr = shellAttributionSource();
+
+            String mime = null;
+            try {
+                mime = (String) icp.getClass().getMethod("getType", AttributionSource.class, Uri.class)
+                        .invoke(icp, attr, uri);
+            } catch (Throwable ignored) {}
+            if (mime == null && desc != null) {
+                for (int i = 0; i < desc.getMimeTypeCount(); i++) {
+                    String m = desc.getMimeType(i);
+                    if (isAllowedImageMime(m)) { mime = m; break; }
+                }
+            }
+            if (!isAllowedImageMime(mime)) {
+                log("CLIP image skipped unsupported mime=" + mime + " auth=" + authority);
+                out.putBoolean("ok", true);
+                out.putBoolean("hasImage", false);
+                return out;
+            }
+
+            final ParcelFileDescriptor srcPfd = (ParcelFileDescriptor) icp.getClass()
+                    .getMethod("openFile", AttributionSource.class, Uri.class, String.class, Class.forName("android.os.ICancellationSignal"))
+                    .invoke(icp, attr, uri, "r", null);
+            if (srcPfd == null) {
+                out.putString("error", "openFile returned null");
+                log("WARN: readClipboardImage openFile null auth=" + authority);
+                return out;
+            }
+
+            final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            final ParcelFileDescriptor readEnd = pipe[0];
+            final ParcelFileDescriptor writeEnd = pipe[1];
+            final Object finalAm = am;
+            final String finalAuth = authority;
+            final IBinder finalToken = token;
+            final String finalMime = mime;
+            // Release provider inside writer thread after the stream finishes!
+            providerAcquired = false;
+            Thread writer = new Thread(() -> {
+                int total = 0;
+                try (InputStream src = new ParcelFileDescriptor.AutoCloseInputStream(srcPfd);
+                     OutputStream dst = new ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = src.read(buf)) >= 0) {
+                        if (n == 0) continue;
+                        total += n;
+                        if (total > MAX_CLIP_IMAGE_BYTES) {
+                            log("WARN: readClipboardImage exceeded max size bytes=" + total);
+                            break;
+                        }
+                        dst.write(buf, 0, n);
+                    }
+                    dst.flush();
+                    log("CLIP image read bytes=" + total + " mime=" + finalMime + " auth=" + finalAuth);
+                } catch (Throwable t) {
+                    log("WARN: readClipboardImage stream error: " + t.getClass().getSimpleName() + ": " + sanitize(t.getMessage()));
+                } finally {
+                    releaseProviderExternal(finalAm, finalAuth, finalToken);
+                }
+            }, "ih-clip-img-out");
+            writer.setDaemon(true);
+            writer.start();
+
+            out.putBoolean("ok", true);
+            out.putBoolean("hasImage", true);
+            out.putString("mime", mime);
+            out.putLong("timestampMs", timestampMs);
+            out.putParcelable("fd", readEnd);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: readClipboardImageBundle failed: " + cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+            out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        } finally {
+            if (providerAcquired) {
+                releaseProviderExternal(am, authority, token);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Reads image bytes from a Binder FD into MediaStore (Pictures/InstantHotspot) via
+     * IActivityManager.getContentProviderExternal("media") + AttributionSource("com.android.shell", uid=2000),
+     * clears IS_PENDING, sets the system clipboard with ClipData(label, mime, uri) (no ContentResolver call),
+     * and deletes the previous temporary synced image so MediaStore never accumulates junk.
+     */
+    private Bundle writeClipboardImageFromFd(String mime, String label, ParcelFileDescriptor readFd) {
+        Bundle out = new Bundle();
+        Uri inserted = null;
+        Object am = null;
+        Object icp = null;
+        Binder token = null;
+        AttributionSource attr = shellAttributionSource();
+        try {
+            if (!isAllowedImageMime(mime)) {
+                out.putString("error", "unsupported mime: " + mime);
+                log("WARN: writeClipboardImage unsupported mime=" + mime);
+                return out;
+            }
+            if (readFd == null) {
+                out.putString("error", "missing image fd");
+                log("WARN: writeClipboardImage missing fd");
+                return out;
+            }
+            am = getActivityManagerService();
+            token = new Binder();
+            icp = acquireProviderExternal(am, "media", token);
+            if (icp == null) {
+                out.putString("error", "media provider unavailable");
+                log("WARN: writeClipboardImage media provider null");
+                return out;
+            }
+
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, "ih_sync_" + System.currentTimeMillis() + extensionForMime(mime));
+            cv.put(MediaStore.Images.Media.MIME_TYPE, mime);
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/InstantHotspot");
+            cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+            inserted = (Uri) icp.getClass()
+                    .getMethod("insert", AttributionSource.class, Uri.class, ContentValues.class, Bundle.class)
+                    .invoke(icp, attr, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv, null);
+            if (inserted == null) {
+                out.putString("error", "MediaStore insert returned null");
+                log("WARN: writeClipboardImage insert null");
+                return out;
+            }
+
+            ParcelFileDescriptor dstPfd = (ParcelFileDescriptor) icp.getClass()
+                    .getMethod("openFile", AttributionSource.class, Uri.class, String.class, Class.forName("android.os.ICancellationSignal"))
+                    .invoke(icp, attr, inserted, "w", null);
+            if (dstPfd == null) {
+                throw new IllegalStateException("MediaStore openFile returned null");
+            }
+
+            int total = 0;
+            try (InputStream src = new ParcelFileDescriptor.AutoCloseInputStream(readFd);
+                 OutputStream dst = new ParcelFileDescriptor.AutoCloseOutputStream(dstPfd)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = src.read(buf)) >= 0) {
+                    if (n == 0) continue;
+                    total += n;
+                    if (total > MAX_CLIP_IMAGE_BYTES) {
+                        throw new IllegalArgumentException("image too large: " + total);
+                    }
+                    dst.write(buf, 0, n);
+                }
+                dst.flush();
+            }
+            if (total <= 0) {
+                throw new IllegalArgumentException("empty image");
+            }
+
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Images.Media.IS_PENDING, 0);
+            icp.getClass()
+                    .getMethod("update", AttributionSource.class, Uri.class, ContentValues.class, Bundle.class)
+                    .invoke(icp, attr, inserted, done, null);
+
+            IBinder cb = getClipboardBinder();
+            if (cb == null) {
+                throw new IllegalStateException("clipboard binder is null");
+            }
+            Object ic = getClipboardService(cb);
+            String safeLabel = (label == null || label.isEmpty()) ? "InstantHotspot" : label;
+            ClipData clip = new ClipData(safeLabel, new String[]{mime}, new ClipData.Item(inserted));
+            ic.getClass()
+                    .getMethod("setPrimaryClip", ClipData.class, String.class, String.class, int.class, int.class)
+                    .invoke(ic, clip, CALLER_PKG, null, 0, 0);
+
+            Uri prev = lastWrittenImageUri;
+            lastWrittenImageUri = inserted;
+            if (prev != null && !prev.equals(inserted)) {
+                try {
+                    icp.getClass()
+                            .getMethod("delete", AttributionSource.class, Uri.class, Bundle.class)
+                            .invoke(icp, attr, prev, null);
+                } catch (Throwable ignored) {}
+            }
+            out.putBoolean("ok", true);
+            out.putInt("bytes", total);
+            log("CLIP image written bytes=" + total + " mime=" + mime);
+        } catch (Throwable t) {
+            if (inserted != null && icp != null) {
+                try {
+                    icp.getClass()
+                            .getMethod("delete", AttributionSource.class, Uri.class, Bundle.class)
+                            .invoke(icp, attr, inserted, null);
+                } catch (Throwable ignored) {}
+            }
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            log("WARN: writeClipboardImageFromFd failed: " + cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+            out.putString("error", cause.getClass().getSimpleName() + ": " + sanitize(cause.getMessage()));
+        } finally {
+            releaseProviderExternal(am, "media", token);
         }
         return out;
     }
@@ -1010,6 +1401,7 @@ public final class HotspotHelperMain {
 
     private void run() {
         Looper.prepareMainLooper();
+        initShellContext();
         log("STARTED uid=" + myUid + " allowedUid=" + allowedUid);
         ensureEventCallbackRegistered();
         registerProcessObserver();

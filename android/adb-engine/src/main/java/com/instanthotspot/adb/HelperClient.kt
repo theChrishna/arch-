@@ -20,10 +20,18 @@ data class ApConfig(
 data class ClipSnapshot(
     val hasClip: Boolean,
     val isText: Boolean,
+    val isImage: Boolean = false,
+    val mime: String? = null,
     val sensitive: Boolean,
     val lockedOrEmpty: Boolean,
     val timestampMs: Long,
     val text: String,
+)
+
+data class ClipImageData(
+    val mime: String,
+    val timestampMs: Long,
+    val bytes: ByteArray,
 )
 
 /**
@@ -264,6 +272,8 @@ class HelperClient {
                 ClipSnapshot(
                     hasClip = bundle.getBoolean("hasClip", false),
                     isText = bundle.getBoolean("isText", false),
+                    isImage = bundle.getBoolean("isImage", false),
+                    mime = bundle.getString("mime"),
                     sensitive = bundle.getBoolean("sensitive", false),
                     lockedOrEmpty = bundle.getBoolean("lockedOrEmpty", false),
                     timestampMs = bundle.getLong("timestampMs", 0L),
@@ -295,6 +305,97 @@ class HelperClient {
                     error(bundle.getString("error") ?: "Failed to write clipboard")
                 }
             } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    /** Reads current clipboard image via helper pipe FD (no 1 MB Binder cap). Never logs contents. */
+    suspend fun getClipImage(): Result<ClipImageData?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                val ok = binder.transact(HelperProtocol.TX_GET_CLIP_IMAGE, data, reply, 0)
+                if (!ok) error("Helper does not support image clipboard read (restart helper)")
+                reply.readException()
+                val bundle = reply.readBundle(javaClass.classLoader)
+                    ?: error("Empty image clipboard bundle")
+                if (!bundle.getBoolean("ok", false)) {
+                    error(bundle.getString("error") ?: "Failed to read clipboard image")
+                }
+                if (!bundle.getBoolean("hasImage", false)) return@runCatching null
+                val mime = bundle.getString("mime") ?: "image/png"
+                val ts = bundle.getLong("timestampMs", 0L)
+                @Suppress("DEPRECATION")
+                val pfd = bundle.getParcelable<android.os.ParcelFileDescriptor>("fd")
+                    ?: error("Missing image pipe fd")
+                val out = java.io.ByteArrayOutputStream()
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                    val buf = ByteArray(32768)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > HelperProtocol.MAX_CLIP_IMAGE_BYTES) {
+                            error("Clipboard image exceeds 8 MB limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                val bytes = out.toByteArray()
+                if (bytes.isEmpty()) null else ClipImageData(mime, ts, bytes)
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    /** Writes an image to MediaStore and sets it on the clipboard via helper pipe FD. */
+    suspend fun setClipImage(bytes: ByteArray, mime: String, label: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(bytes.isNotEmpty() && bytes.size <= HelperProtocol.MAX_CLIP_IMAGE_BYTES) {
+                "Invalid image size"
+            }
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val pipe = android.os.ParcelFileDescriptor.createPipe()
+            val readEnd = pipe[0]
+            val writeEnd = pipe[1]
+            val writer = Thread {
+                try {
+                    android.os.ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    }
+                } catch (_: Throwable) {}
+            }.apply {
+                isDaemon = true
+                name = "ih-clip-img-in"
+                start()
+            }
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                data.writeString(mime)
+                data.writeString(label)
+                data.writeFileDescriptor(readEnd.fileDescriptor)
+                val ok = binder.transact(HelperProtocol.TX_SET_CLIP_IMAGE, data, reply, 0)
+                if (!ok) error("Helper does not support image clipboard write (restart helper)")
+                reply.readException()
+                val bundle = reply.readBundle(javaClass.classLoader)
+                    ?: error("Empty image write bundle")
+                if (!bundle.getBoolean("ok", false)) {
+                    error(bundle.getString("error") ?: "Failed to write clipboard image")
+                }
+            } finally {
+                runCatching { readEnd.close() }
+                runCatching { writer.join(2_000L) }
                 data.recycle()
                 reply.recycle()
             }

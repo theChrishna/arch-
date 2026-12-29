@@ -97,6 +97,13 @@ final class ClipboardSyncManager: ObservableObject {
         lastClipEventSeq = 0
     }
 
+    /// Keeps BLE fallback from re-sending a clip that UniversalClipboardHub just wrote to NSPasteboard.
+    func noteExternalPasteboardWrite() {
+        lastSeenChangeCount = NSPasteboard.general.changeCount
+    }
+
+    var isHandledByHub: (() -> Bool)?
+
     func flushPendingIfReady() {
         guard isEnabled, !helperStopped, let bytes = pendingBytes else { return }
         let nowMs = Self.nowEpochMs()
@@ -236,6 +243,10 @@ final class ClipboardSyncManager: ObservableObject {
         lastSeenChangeCount = currentCount
 
         guard isEnabled else { return }
+        if isHandledByHub?() == true {
+            // Active device is already connected over the TCP hub (prevents double-sending over BLE).
+            return
+        }
         if helperStopped {
             statusText = "Paused (helper stopped on phone)"
             return
