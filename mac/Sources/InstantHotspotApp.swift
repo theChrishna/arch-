@@ -8,6 +8,7 @@ struct InstantHotspotApp: App {
     @StateObject private var uclipHub: UniversalClipboardHub
     @StateObject private var remoteInput: RemoteInputServer
     @StateObject private var webcam: WebcamReceiver
+    @StateObject private var notifSync: NotificationSyncReceiver
     @StateObject private var loginItem = LaunchAtLogin()
     private let webcamPreview: WebcamPreviewWindowController
 
@@ -18,6 +19,7 @@ struct InstantHotspotApp: App {
         let hub = UniversalClipboardHub()
         let inputServer = RemoteInputServer()
         let webcamReceiver = WebcamReceiver()
+        let notifReceiver = NotificationSyncReceiver()
         let previewController = WebcamPreviewWindowController(receiver: webcamReceiver)
         Self.wireCallbacks(
             ble: bleManager,
@@ -26,7 +28,8 @@ struct InstantHotspotApp: App {
             uclipHub: hub,
             remoteInput: inputServer,
             webcam: webcamReceiver,
-            webcamPreview: previewController
+            webcamPreview: previewController,
+            notifSync: notifReceiver
         )
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
@@ -34,6 +37,7 @@ struct InstantHotspotApp: App {
         _uclipHub = StateObject(wrappedValue: hub)
         _remoteInput = StateObject(wrappedValue: inputServer)
         _webcam = StateObject(wrappedValue: webcamReceiver)
+        _notifSync = StateObject(wrappedValue: notifReceiver)
         self.webcamPreview = previewController
     }
 
@@ -346,6 +350,25 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Phone notifications", isOn: $notifSync.isEnabled)
+                        .font(.caption)
+                    if notifSync.isEnabled {
+                        LabeledRow("Alerts", notifSync.statusText)
+                            .font(.caption2)
+                            .foregroundColor(notifSync.permissionGranted ? .secondary : .orange)
+                        if !notifSync.permissionGranted {
+                            Button("Allow Notifications") {
+                                notifSync.requestPermissionIfNeeded()
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
                     Toggle("Start at login", isOn: Binding(
                         get: { loginItem.isEnabled },
                         set: { loginItem.setEnabled($0) }
@@ -397,11 +420,14 @@ struct InstantHotspotApp: App {
         uclipHub: UniversalClipboardHub,
         remoteInput: RemoteInputServer,
         webcam: WebcamReceiver,
-        webcamPreview: WebcamPreviewWindowController
+        webcamPreview: WebcamPreviewWindowController,
+        notifSync: NotificationSyncReceiver
     ) {
         uclipHub.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         uclipHub.onPasteboardWritten = { clipboard.noteExternalPasteboardWrite() }
         uclipHub.logTrace = { line in ble.logExternalTrace(line) }
+        notifSync.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
+        notifSync.logTrace = { line in ble.logExternalTrace(line) }
         webcam.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         webcam.logTrace = { line in ble.logExternalTrace(line) }
         webcam.onDecodedFrame = { pixelBuffer in

@@ -23,6 +23,7 @@ swiftc \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework CoreImage \
+  -framework UserNotifications \
   -framework ServiceManagement \
   -framework CryptoKit \
   -framework Security \
@@ -37,6 +38,7 @@ swiftc \
   "$DIR/Sources/RemoteInputServer.swift" \
   "$DIR/Sources/WebcamReceiver.swift" \
   "$DIR/Sources/WebcamPreviewWindow.swift" \
+  "$DIR/Sources/NotificationSyncReceiver.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"
 

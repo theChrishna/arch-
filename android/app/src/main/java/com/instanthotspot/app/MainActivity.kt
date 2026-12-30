@@ -95,6 +95,7 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     var macCodeInput by remember { mutableStateOf("") }
     var showRemoteInput by remember { mutableStateOf(false) }
     var showWebcam by remember { mutableStateOf(false) }
+    var showNotifSync by remember { mutableStateOf(false) }
     var bgHealth by remember { mutableStateOf(BackgroundReliability.readHealth(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -188,6 +189,11 @@ private fun InstantHotspotScreen(controller: HotspotController) {
 
     if (showWebcam) {
         WebcamScreen(onBack = { showWebcam = false })
+        return
+    }
+
+    if (showNotifSync) {
+        NotificationSyncScreen(onBack = { showNotifSync = false })
         return
     }
 
@@ -553,6 +559,12 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Open Mac Webcam")
+                        }
+                        OutlinedButton(
+                            onClick = { showNotifSync = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Notification Sync")
                         }
                     }
                 }
