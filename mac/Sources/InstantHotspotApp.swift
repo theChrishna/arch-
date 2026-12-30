@@ -7,7 +7,9 @@ struct InstantHotspotApp: App {
     @StateObject private var clipboard: ClipboardSyncManager
     @StateObject private var uclipHub: UniversalClipboardHub
     @StateObject private var remoteInput: RemoteInputServer
+    @StateObject private var webcam: WebcamReceiver
     @StateObject private var loginItem = LaunchAtLogin()
+    private let webcamPreview: WebcamPreviewWindowController
 
     init() {
         let bleManager = BleManager()
@@ -15,12 +17,24 @@ struct InstantHotspotApp: App {
         let clipManager = ClipboardSyncManager()
         let hub = UniversalClipboardHub()
         let inputServer = RemoteInputServer()
-        Self.wireCallbacks(ble: bleManager, wifi: wifiJoiner, clipboard: clipManager, uclipHub: hub, remoteInput: inputServer)
+        let webcamReceiver = WebcamReceiver()
+        let previewController = WebcamPreviewWindowController(receiver: webcamReceiver)
+        Self.wireCallbacks(
+            ble: bleManager,
+            wifi: wifiJoiner,
+            clipboard: clipManager,
+            uclipHub: hub,
+            remoteInput: inputServer,
+            webcam: webcamReceiver,
+            webcamPreview: previewController
+        )
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
         _clipboard = StateObject(wrappedValue: clipManager)
         _uclipHub = StateObject(wrappedValue: hub)
         _remoteInput = StateObject(wrappedValue: inputServer)
+        _webcam = StateObject(wrappedValue: webcamReceiver)
+        self.webcamPreview = previewController
     }
 
     var body: some Scene {
@@ -301,6 +315,37 @@ struct InstantHotspotApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Phone webcam (OBS feed)", isOn: $webcam.isEnabled)
+                        .font(.caption)
+                    if webcam.isEnabled {
+                        LabeledRow("Webcam", webcam.statusText)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        LabeledRow("Stream", "\(webcam.videoSizeText) · \(webcam.fpsText)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        if webcam.obsConnectedCount > 0 {
+                            LabeledRow("OBS", "Connected (\(webcam.obsConnectedCount))")
+                                .font(.caption2)
+                                .foregroundColor(.green)
+                        }
+                        HStack(spacing: 8) {
+                            Button("Preview") { webcamPreview.show() }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                            Button("Copy OBS URL") { webcam.copyObsStreamURL() }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                            Button("Open OBS") { webcam.openOBS() }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
                     Toggle("Start at login", isOn: Binding(
                         get: { loginItem.isEnabled },
                         set: { loginItem.setEnabled($0) }
@@ -345,10 +390,23 @@ struct InstantHotspotApp: App {
     }
 
     @MainActor
-    private static func wireCallbacks(ble: BleManager, wifi: WifiJoiner, clipboard: ClipboardSyncManager, uclipHub: UniversalClipboardHub, remoteInput: RemoteInputServer) {
+    private static func wireCallbacks(
+        ble: BleManager,
+        wifi: WifiJoiner,
+        clipboard: ClipboardSyncManager,
+        uclipHub: UniversalClipboardHub,
+        remoteInput: RemoteInputServer,
+        webcam: WebcamReceiver,
+        webcamPreview: WebcamPreviewWindowController
+    ) {
         uclipHub.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         uclipHub.onPasteboardWritten = { clipboard.noteExternalPasteboardWrite() }
         uclipHub.logTrace = { line in ble.logExternalTrace(line) }
+        webcam.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
+        webcam.logTrace = { line in ble.logExternalTrace(line) }
+        webcam.onDecodedFrame = { pixelBuffer in
+            webcamPreview.updateFrame(pixelBuffer)
+        }
         remoteInput.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         remoteInput.deviceKeyProvider = { KeychainStore.loadDeviceKey() }
         remoteInput.logTrace = { line in ble.logExternalTrace(line) }

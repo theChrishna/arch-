@@ -94,6 +94,7 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     var showRepairFields by remember { mutableStateOf(false) }
     var macCodeInput by remember { mutableStateOf("") }
     var showRemoteInput by remember { mutableStateOf(false) }
+    var showWebcam by remember { mutableStateOf(false) }
     var bgHealth by remember { mutableStateOf(BackgroundReliability.readHealth(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -182,6 +183,11 @@ private fun InstantHotspotScreen(controller: HotspotController) {
 
     if (showRemoteInput) {
         RemoteInputScreen(onBack = { showRemoteInput = false })
+        return
+    }
+
+    if (showWebcam) {
+        WebcamScreen(onBack = { showWebcam = false })
         return
     }
 
@@ -541,6 +547,12 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Open Trackpad & Keyboard")
+                        }
+                        OutlinedButton(
+                            onClick = { showWebcam = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open Mac Webcam")
                         }
                     }
                 }

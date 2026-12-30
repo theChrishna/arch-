@@ -19,6 +19,10 @@ swiftc \
   -framework CoreLocation \
   -framework Network \
   -framework ApplicationServices \
+  -framework VideoToolbox \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework CoreImage \
   -framework ServiceManagement \
   -framework CryptoKit \
   -framework Security \
@@ -31,6 +35,8 @@ swiftc \
   "$DIR/Sources/UniversalClipboardHub.swift" \
   "$DIR/Sources/MultiPinchGestureHandler.swift" \
   "$DIR/Sources/RemoteInputServer.swift" \
+  "$DIR/Sources/WebcamReceiver.swift" \
+  "$DIR/Sources/WebcamPreviewWindow.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"
 
