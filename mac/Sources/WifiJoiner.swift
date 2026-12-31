@@ -97,9 +97,9 @@ final class WifiJoiner: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func retryJoinAfterCredsSync(updated: Bool) {
-        if updated && autoConnectEnabled && !isJoining {
+        if updated && !isJoining {
             hasRetriedAfterSync = true
-            joinHotspot(resetRetryFlag: false)
+            joinHotspot(resetRetryFlag: false, force: true)
         } else if !updated && hasRetriedAfterSync {
             joinError = "Could not join hotspot — check saved password"
         }
@@ -143,8 +143,8 @@ final class WifiJoiner: NSObject, ObservableObject, CLLocationManagerDelegate {
         joinError = nil
     }
 
-    func joinHotspot(resetRetryFlag: Bool = true) {
-        guard autoConnectEnabled else { return }
+    func joinHotspot(resetRetryFlag: Bool = true, force: Bool = false) {
+        guard autoConnectEnabled || force else { return }
         guard !isJoining else { return }
         if resetRetryFlag {
             hasRetriedAfterSync = false

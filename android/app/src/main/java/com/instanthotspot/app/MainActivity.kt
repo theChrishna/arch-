@@ -94,19 +94,47 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     var showRepairFields by remember { mutableStateOf(false) }
     var macCodeInput by remember { mutableStateOf("") }
     var showRemoteInput by remember { mutableStateOf(false) }
+    var pendingConnectMac by remember { mutableStateOf(false) }
     var showWebcam by remember { mutableStateOf(false) }
+    var webcamAutoStartToken by remember { mutableStateOf(0L) }
+    var webcamRemoteStopToken by remember { mutableStateOf(0L) }
+    var lastHandledWebcamSeq by remember { mutableStateOf(bleState.remoteWebcamCommandSeq) }
     var showNotifSync by remember { mutableStateOf(false) }
+    var showScreenMirror by remember { mutableStateOf(false) }
     var bgHealth by remember { mutableStateOf(BackgroundReliability.readHealth(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                bgHealth = BackgroundReliability.readHealth(context)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    com.instanthotspot.ble.BleStateBus.appInForeground = true
+                    bgHealth = BackgroundReliability.readHealth(context)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    com.instanthotspot.ble.BleStateBus.appInForeground = false
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            com.instanthotspot.ble.BleStateBus.appInForeground = false
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(bleState.remoteWebcamCommandSeq) {
+        val seq = bleState.remoteWebcamCommandSeq
+        if (seq > lastHandledWebcamSeq) {
+            lastHandledWebcamSeq = seq
+            if (bleState.remoteWebcamStart) {
+                webcamAutoStartToken = seq
+                showWebcam = true
+            } else {
+                webcamRemoteStopToken = seq
+            }
+        }
     }
 
     val requiredPermissions = remember {
@@ -152,6 +180,16 @@ private fun InstantHotspotScreen(controller: HotspotController) {
         }
     }
 
+    LaunchedEffect(state.hotspotState, state.transition, pendingConnectMac) {
+        if (!pendingConnectMac) return@LaunchedEffect
+        if (state.hotspotState.name == "ON" && state.transition != HotspotTransition.TURNING_OFF) {
+            pendingConnectMac = false
+            BleHotspotService.sendAction(context, BleHotspotService.ACTION_CONNECT_MAC_TO_HOTSPOT)
+        } else if (state.transition == HotspotTransition.TURNING_OFF) {
+            pendingConnectMac = false
+        }
+    }
+
     DisposableEffect(Unit) {
         controller.discovery.start()
         onDispose { controller.discovery.stop() }
@@ -188,12 +226,24 @@ private fun InstantHotspotScreen(controller: HotspotController) {
     }
 
     if (showWebcam) {
-        WebcamScreen(onBack = { showWebcam = false })
+        WebcamScreen(
+            autoStartToken = webcamAutoStartToken,
+            remoteStopToken = webcamRemoteStopToken,
+            onBack = {
+                webcamAutoStartToken = 0L
+                showWebcam = false
+            },
+        )
         return
     }
 
     if (showNotifSync) {
         NotificationSyncScreen(onBack = { showNotifSync = false })
+        return
+    }
+
+    if (showScreenMirror) {
+        ScreenMirrorScreen(onBack = { showScreenMirror = false })
         return
     }
 
@@ -383,6 +433,30 @@ private fun InstantHotspotScreen(controller: HotspotController) {
             }
         }
 
+        if (bleState.paired) {
+            Button(
+                onClick = {
+                    if (state.hotspotState.name == "ON") {
+                        BleHotspotService.sendAction(context, BleHotspotService.ACTION_CONNECT_MAC_TO_HOTSPOT)
+                    } else {
+                        pendingConnectMac = true
+                        scope.launch { controller.setHotspot(on = true) }
+                    }
+                },
+                enabled = bleState.macConnected && !state.busy && state.transition != HotspotTransition.TURNING_OFF,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    when {
+                        pendingConnectMac || state.transition == HotspotTransition.TURNING_ON -> "Turning on & connecting Mac..."
+                        !bleState.macConnected -> "Connect Mac to Hotspot (BLE disconnected)"
+                        state.hotspotState.name == "ON" -> "Connect Mac to Hotspot"
+                        else -> "Turn ON & Connect Mac"
+                    },
+                )
+            }
+        }
+
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(14.dp),
@@ -565,6 +639,12 @@ private fun InstantHotspotScreen(controller: HotspotController) {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Notification Sync")
+                        }
+                        OutlinedButton(
+                            onClick = { showScreenMirror = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Screen Mirroring")
                         }
                     }
                 }

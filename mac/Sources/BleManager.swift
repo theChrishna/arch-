@@ -19,6 +19,8 @@ final class BleManager: NSObject, ObservableObject {
 
     /// Fired once when a user-initiated ON click is confirmed ON by the phone.
     var onHotspotConfirmedOn: (() -> Void)?
+    /// Fired when the user explicitly taps "Connect Mac to Hotspot" on the phone.
+    var onJoinMacRequested: (() -> Void)?
     /// Fired when encrypted hotspot credentials are decrypted from the phone. Never log them.
     /// Returns true if the stored Keychain value changed.
     var onApCredsReceived: ((String, String) -> Bool)?
@@ -36,6 +38,8 @@ final class BleManager: NSObject, ObservableObject {
     private var waitingToNotifyOn = false
     private var shouldSyncCredsWhenIdle = false
     private var shouldSendMacEndpointWhenIdle = false
+    private var pendingStartMirrorAfterEndpoint = false
+    private var pendingStartWebcamAfterEndpoint = false
 
     private let serviceCBUUID = CBUUID(string: BleConstants.serviceUUID)
     private let pairCharCBUUID = CBUUID(string: BleConstants.pairCharUUID)
@@ -324,6 +328,33 @@ final class BleManager: NSObject, ObservableObject {
         waitingToNotifyOn = false
         cancelTransitionFallback()
         requestCommand(BleConstants.msgCmdOff, label: "Turning off...")
+    }
+
+    func sendStartMirror() {
+        // Send live Mac IP hint first so Android always connects to the current interface IP.
+        if let ep = macEndpointProvider?(), !ep.host.isEmpty {
+            pendingStartMirrorAfterEndpoint = true
+            requestCommand(BleConstants.msgCmdSetMacEndpoint, label: "Starting mirror...")
+        } else {
+            requestCommand(BleConstants.msgCmdStartMirror, label: "Starting mirror...")
+        }
+    }
+
+    func sendStopMirror() {
+        requestCommand(BleConstants.msgCmdStopMirror, label: "Stopping mirror...")
+    }
+
+    func sendStartWebcam() {
+        if let ep = macEndpointProvider?(), !ep.host.isEmpty {
+            pendingStartWebcamAfterEndpoint = true
+            requestCommand(BleConstants.msgCmdSetMacEndpoint, label: "Starting webcam...")
+        } else {
+            requestCommand(BleConstants.msgCmdStartWebcam, label: "Starting webcam...")
+        }
+    }
+
+    func sendStopWebcam() {
+        requestCommand(BleConstants.msgCmdStopWebcam, label: "Stopping webcam...")
     }
 
     func requestApCreds() {
@@ -949,10 +980,26 @@ final class BleManager: NSObject, ObservableObject {
             let errCode = BleCrypto.beToInt32(errBe)
             let info = String(data: msgBytes, encoding: .utf8) ?? ""
             trace("RX RESULT ok cmd=0x\(String(format: "%02x", completedCmd ?? 0)) state=\(state) errCode=\(errCode) info=\(info)")
-            if completedCmd != BleConstants.msgCmdSetMacEndpoint {
-                applyHotspotState(state, info: info, errCode: errCode, isEvent: false)
-            } else {
+            if completedCmd == BleConstants.msgCmdSetMacEndpoint {
                 trace("RX MAC_ENDPOINT ack ok (\(info))")
+                if pendingStartMirrorAfterEndpoint {
+                    pendingStartMirrorAfterEndpoint = false
+                    requestCommand(BleConstants.msgCmdStartMirror, label: "Starting mirror...")
+                    return
+                }
+                if pendingStartWebcamAfterEndpoint {
+                    pendingStartWebcamAfterEndpoint = false
+                    requestCommand(BleConstants.msgCmdStartWebcam, label: "Starting webcam...")
+                    return
+                }
+            } else if completedCmd == BleConstants.msgCmdStartMirror || completedCmd == BleConstants.msgCmdStopMirror {
+                lastResult = info.isEmpty ? (completedCmd == BleConstants.msgCmdStartMirror ? "Mirror started" : "Mirror stopped") : info
+                if errCode != 0 { lastError = info }
+            } else if completedCmd == BleConstants.msgCmdStartWebcam || completedCmd == BleConstants.msgCmdStopWebcam {
+                lastResult = info.isEmpty ? (completedCmd == BleConstants.msgCmdStartWebcam ? "Webcam started" : "Webcam stopped") : info
+                if errCode != 0 { lastError = info == "OPEN_APP_FOR_CAM" ? "Open Instant Hotspot on phone for Webcam" : info }
+            } else {
+                applyHotspotState(state, info: info, errCode: errCode, isEvent: false)
             }
             if shouldSyncCredsWhenIdle && !isBusy && isConnected && isPaired {
                 requestApCreds()
@@ -1014,6 +1061,13 @@ final class BleManager: NSObject, ObservableObject {
     }
 
     private func applyHotspotState(_ state: UInt8, info: String, errCode: Int32, isEvent: Bool) {
+        if state == BleConstants.stateJoinMac {
+            trace("RX EVENT phone requested Mac join hotspot")
+            lastResult = "Phone requested Mac Wi-Fi join"
+            lastError = "None"
+            onJoinMacRequested?()
+            return
+        }
         if let target = expectedTargetState {
             if state == target {
                 cancelTransitionFallback()

@@ -45,7 +45,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 
 @Composable
-fun WebcamScreen(onBack: () -> Unit) {
+fun WebcamScreen(
+    autoStartToken: Long = 0L,
+    remoteStopToken: Long = 0L,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val streamer = remember { WebcamStreamer(context) }
     val isStreaming by streamer.isStreaming.collectAsState()
@@ -88,8 +92,26 @@ fun WebcamScreen(onBack: () -> Unit) {
 
     LaunchedEffect(bleState.macEndpointHost) {
         val h = bleState.macEndpointHost
-        if (!h.isNullOrBlank() && host.isBlank()) {
+        if (!h.isNullOrBlank() && !isStreaming) {
             host = h
+        }
+    }
+
+    LaunchedEffect(autoStartToken) {
+        if (autoStartToken > 0L && !isStreaming) {
+            val liveHost = bleState.macEndpointHost?.takeIf { it.isNotBlank() } ?: host
+            host = liveHost
+            if (hasCameraPerm) {
+                streamer.start(liveHost, currentPort(), useFront, fullHd, currentDisplayRotationDegrees())
+            } else {
+                permLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    LaunchedEffect(remoteStopToken) {
+        if (remoteStopToken > 0L && isStreaming) {
+            streamer.stop()
         }
     }
 

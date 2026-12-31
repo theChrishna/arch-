@@ -85,8 +85,12 @@ public final class HotspotHelperMain {
     private static final int TX_UNREGISTER_CLIP_LISTENER = 12;
     private static final int TX_GET_CLIP_IMAGE = 13;
     private static final int TX_SET_CLIP_IMAGE = 14;
+    private static final int TX_START_MIRROR = 15;
+    private static final int TX_STOP_MIRROR = 16;
+    private static final int TX_MIRROR_STATUS = 17;
     private static final int MAX_CLIP_IMAGE_BYTES = 8 * 1024 * 1024;
     private volatile Uri lastWrittenImageUri = null;
+    private final ScreenMirrorServer mirrorServer = new ScreenMirrorServer(HotspotHelperMain::log);
 
     // State / clipboard listener callback transaction codes
     private static final int TX_ON_STATE_CHANGED = 1;
@@ -196,7 +200,7 @@ public final class HotspotHelperMain {
                 reply.writeString(BINDER_DESC);
                 return true;
             }
-            if (code < TX_PING || code > TX_SET_CLIP_IMAGE) {
+            if (code < TX_PING || code > TX_MIRROR_STATUS) {
                 return super.onTransact(code, data, reply, flags);
             }
 
@@ -275,6 +279,38 @@ public final class HotspotHelperMain {
                 return true;
             }
 
+            if (code == TX_START_MIRROR) {
+                String host = data.readString();
+                int port = data.readInt();
+                String deviceName = data.readString();
+                int maxDim = data.readInt();
+                int bitrate = data.readInt();
+                byte[] derivedKey = data.createByteArray();
+                mirrorServer.setBaseContext(cachedShellContext);
+                boolean started = mirrorServer.start(host, port, deviceName, maxDim, bitrate, derivedKey);
+                if (derivedKey != null) java.util.Arrays.fill(derivedKey, (byte) 0);
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeInt(started ? 1 : 0);
+                }
+                return true;
+            }
+
+            if (code == TX_STOP_MIRROR) {
+                mirrorServer.stop();
+                if (reply != null) reply.writeNoException();
+                return true;
+            }
+
+            if (code == TX_MIRROR_STATUS) {
+                Bundle st = mirrorServer.getStatusBundle();
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeBundle(st);
+                }
+                return true;
+            }
+
             if (code == TX_REGISTER_LISTENER) {
                 IBinder listener = data.readStrongBinder();
                 if (listener != null) {
@@ -302,6 +338,7 @@ public final class HotspotHelperMain {
             }
 
             if (code == TX_STOP_HELPER) {
+                mirrorServer.stop();
                 new Thread(() -> {
                     try {
                         Thread.sleep(150);

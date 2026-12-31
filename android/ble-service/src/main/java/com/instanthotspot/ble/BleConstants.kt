@@ -28,6 +28,10 @@ object BleConstants {
     const val MSG_CMD_GET_AP_CREDS: Byte = 0x24
     const val MSG_CMD_SET_CLIP: Byte = 0x25
     const val MSG_CMD_SET_MAC_ENDPOINT: Byte = 0x26
+    const val MSG_CMD_START_MIRROR: Byte = 0x27
+    const val MSG_CMD_STOP_MIRROR: Byte = 0x28
+    const val MSG_CMD_START_WEBCAM: Byte = 0x29
+    const val MSG_CMD_STOP_WEBCAM: Byte = 0x2A
 
     // Response messages
     const val MSG_RSP_CHALLENGE: Byte = 0x30
@@ -54,6 +58,7 @@ object BleConstants {
     const val STATE_TURNING_ON: Byte = 3
     const val STATE_TURNING_OFF: Byte = 4
     const val STATE_HELPER_STOPPED: Byte = 5
+    const val STATE_JOIN_MAC: Byte = 6
 
     // Limits
     const val PAIRING_TIMEOUT_MS = 120_000L

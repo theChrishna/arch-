@@ -175,6 +175,10 @@ class BleHotspotService : Service() {
             ACTION_CANCEL_PAIRING -> cancelPairingMode("Pairing cancelled")
             ACTION_SUBMIT_CODE -> submitPairingCode(intent.getStringExtra(EXTRA_CODE).orEmpty())
             ACTION_UNPAIR -> unpairMac()
+            ACTION_CONNECT_MAC_TO_HOTSPOT -> {
+                pushCustomEventIfConnected(BleConstants.STATE_JOIN_MAC, "Connect Mac")
+                BleStateBus.update { it.copy(lastBleMessage = "Sent connect request to Mac") }
+            }
             ACTION_SET_CLIPBOARD_ENABLED -> {
                 clipboardSync.setEnabled(intent.getBooleanExtra(EXTRA_ENABLED, true))
             }
@@ -468,7 +472,9 @@ class BleHotspotService : Service() {
     }
 
     private fun clearPendingNotifications() {
-        pendingNotifyAck?.cancel()
+        // Complete with -1 instead of cancelling so notifyWorkerJob's ack.await() never
+        // throws CancellationException and permanently kills the BLE TX worker coroutine.
+        pendingNotifyAck?.complete(-1)
         pendingNotifyAck = null
         while (controlNotifyChannel.tryReceive().isSuccess) {
             // Drain stale high-priority control frames for the closed connection.
@@ -482,13 +488,20 @@ class BleHotspotService : Service() {
         if (notifyWorkerJob?.isActive == true) return
         notifyWorkerJob = scope.launch {
             while (true) {
-                // Hotspot commands/responses/events ALWAYS take priority over clipboard frames.
-                val next = controlNotifyChannel.tryReceive().getOrNull()
-                    ?: clipNotifyChannel.tryReceive().getOrNull()
-                if (next != null) {
-                    sendSingleNotification(next)
-                } else {
-                    notifySignal.receive()
+                try {
+                    // Hotspot commands/responses/events ALWAYS take priority over clipboard frames.
+                    val next = controlNotifyChannel.tryReceive().getOrNull()
+                        ?: clipNotifyChannel.tryReceive().getOrNull()
+                    if (next != null) {
+                        sendSingleNotification(next)
+                    } else {
+                        notifySignal.receive()
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "TX notify worker error: ${t.message}")
+                    delay(50)
                 }
             }
         }
@@ -816,6 +829,7 @@ class BleHotspotService : Service() {
                 Log.w(TAG, "TX enqueue failed for type=0x${"%02x".format(msgType)}")
             }
         }
+        startNotifyWorker()
         notifySignal.trySend(Unit)
     }
 
@@ -1082,11 +1096,15 @@ class BleHotspotService : Service() {
             return
         }
 
-        // Fixed command allowlist ONLY: STATUS, ON, OFF, GET_AP_CREDS.
+        // Fixed command allowlist ONLY: STATUS, ON, OFF, GET_AP_CREDS, START/STOP MIRROR, START/STOP WEBCAM.
         if (cmd != BleConstants.MSG_CMD_STATUS &&
             cmd != BleConstants.MSG_CMD_ON &&
             cmd != BleConstants.MSG_CMD_OFF &&
-            cmd != BleConstants.MSG_CMD_GET_AP_CREDS
+            cmd != BleConstants.MSG_CMD_GET_AP_CREDS &&
+            cmd != BleConstants.MSG_CMD_START_MIRROR &&
+            cmd != BleConstants.MSG_CMD_STOP_MIRROR &&
+            cmd != BleConstants.MSG_CMD_START_WEBCAM &&
+            cmd != BleConstants.MSG_CMD_STOP_WEBCAM
         ) {
             Log.w(TAG, "CMD rejected unknown=0x${"%02x".format(cmd)}")
             sendError(device, rspChar, "UNKNOWN_CMD")
@@ -1233,6 +1251,84 @@ class BleHotspotService : Service() {
                         sendError(device, rspChar, "AP_CREDS_ERR:${err.message?.take(32) ?: "fail"}")
                     },
                 )
+            }
+            BleConstants.MSG_CMD_START_MIRROR -> {
+                val mirrorPrefs = getSharedPreferences("ih_mirror", Context.MODE_PRIVATE)
+                val remotePrefs = getSharedPreferences("ih_remote_input", Context.MODE_PRIVATE)
+                val usbMode = mirrorPrefs.getBoolean("usb_mode_v1", false)
+                val host = if (usbMode) {
+                    "127.0.0.1"
+                } else {
+                    BleStateBus.state.value.macEndpointHost?.trim().orEmpty()
+                        .ifEmpty { mirrorPrefs.getString("mac_host", "").orEmpty().trim() }
+                        .ifEmpty { remotePrefs.getString("mac_host", "").orEmpty().trim() }
+                }
+                val port = mirrorPrefs.getInt("mac_port", 49560)
+                val highQ = mirrorPrefs.getBoolean("high_quality_v2", true)
+                val maxDim = if (highQ) 2400 else 1600
+                val bitrate = if (usbMode) 16_000_000 else if (highQ) 8_000_000 else 5_000_000
+                if (host.isEmpty()) {
+                    sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_OFF, -1, challenge, "No Mac IP")
+                } else {
+                    val derived = BleCrypto.hkdfSha256(
+                        ikm = deviceKey,
+                        salt = "IH-MIRROR-SALT-V1".toByteArray(Charsets.UTF_8),
+                        info = "IH-MIRROR-KEY-V1".toByteArray(Charsets.UTF_8),
+                    )
+                    val res = helperClient.startMirror(
+                        host = host,
+                        port = port,
+                        deviceName = android.os.Build.MODEL ?: "Android",
+                        maxDim = maxDim,
+                        bitrate = bitrate,
+                        derivedKey = derived,
+                    )
+                    derived.fill(0)
+                    res.fold(
+                        onSuccess = { ok ->
+                            val st = if (ok) BleConstants.STATE_ON else BleConstants.STATE_OFF
+                            sendSignedResponse(device, rspChar, deviceKey, st, if (ok) 0 else -1, challenge, if (ok) "MIRROR_STARTED" else "MIRROR_REFUSED")
+                            BleStateBus.update { it.copy(lastBleMessage = if (ok) "Mac started Screen Mirroring" else "Mirroring refused") }
+                        },
+                        onFailure = { err ->
+                            sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_OFF, -1, challenge, err.message ?: "MIRROR_ERR")
+                        },
+                    )
+                }
+            }
+            BleConstants.MSG_CMD_STOP_MIRROR -> {
+                helperClient.stopMirror()
+                sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_OFF, 0, challenge, "MIRROR_STOPPED")
+                BleStateBus.update { it.copy(lastBleMessage = "Mac stopped Screen Mirroring") }
+            }
+            BleConstants.MSG_CMD_START_WEBCAM -> {
+                val fg = BleStateBus.appInForeground
+                BleStateBus.update {
+                    it.copy(
+                        remoteWebcamCommandSeq = it.remoteWebcamCommandSeq + 1L,
+                        remoteWebcamStart = true,
+                        lastBleMessage = if (fg) "Mac started Webcam" else "Open app on phone for Webcam",
+                    )
+                }
+                sendSignedResponse(
+                    device,
+                    rspChar,
+                    deviceKey,
+                    if (fg) BleConstants.STATE_ON else BleConstants.STATE_OFF,
+                    if (fg) 0 else -1,
+                    challenge,
+                    if (fg) "WEBCAM_STARTING" else "OPEN_APP_FOR_CAM",
+                )
+            }
+            BleConstants.MSG_CMD_STOP_WEBCAM -> {
+                BleStateBus.update {
+                    it.copy(
+                        remoteWebcamCommandSeq = it.remoteWebcamCommandSeq + 1L,
+                        remoteWebcamStart = false,
+                        lastBleMessage = "Mac stopped Webcam",
+                    )
+                }
+                sendSignedResponse(device, rspChar, deviceKey, BleConstants.STATE_OFF, 0, challenge, "WEBCAM_STOPPED")
             }
         }
     }
@@ -1405,6 +1501,7 @@ class BleHotspotService : Service() {
         const val ACTION_CANCEL_PAIRING = "com.instanthotspot.ble.CANCEL_PAIRING"
         const val ACTION_SUBMIT_CODE = "com.instanthotspot.ble.SUBMIT_CODE"
         const val ACTION_UNPAIR = "com.instanthotspot.ble.UNPAIR"
+        const val ACTION_CONNECT_MAC_TO_HOTSPOT = "com.instanthotspot.ble.CONNECT_MAC_TO_HOTSPOT"
         const val ACTION_SET_CLIPBOARD_ENABLED = "com.instanthotspot.ble.SET_CLIPBOARD_ENABLED"
         const val EXTRA_CODE = "code"
         const val EXTRA_ENABLED = "enabled"

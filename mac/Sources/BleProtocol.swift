@@ -21,6 +21,10 @@ enum BleConstants {
     static let msgCmdGetApCreds: UInt8 = 0x24
     static let msgCmdSetClip: UInt8 = 0x25
     static let msgCmdSetMacEndpoint: UInt8 = 0x26
+    static let msgCmdStartMirror: UInt8 = 0x27
+    static let msgCmdStopMirror: UInt8 = 0x28
+    static let msgCmdStartWebcam: UInt8 = 0x29
+    static let msgCmdStopWebcam: UInt8 = 0x2A
 
     static let msgRspChallenge: UInt8 = 0x30
     static let msgRspResult: UInt8 = 0x31
@@ -42,6 +46,7 @@ enum BleConstants {
     static let stateTurningOn: UInt8 = 3
     static let stateTurningOff: UInt8 = 4
     static let stateHelperStopped: UInt8 = 5
+    static let stateJoinMac: UInt8 = 6
 
     static let nonceLen = 16
     static let pubKeyX963Len = 65

@@ -9,8 +9,10 @@ struct InstantHotspotApp: App {
     @StateObject private var remoteInput: RemoteInputServer
     @StateObject private var webcam: WebcamReceiver
     @StateObject private var notifSync: NotificationSyncReceiver
+    @StateObject private var screenMirror: ScreenMirrorReceiver
     @StateObject private var loginItem = LaunchAtLogin()
     private let webcamPreview: WebcamPreviewWindowController
+    private let screenMirrorWindow: ScreenMirrorWindowController
 
     init() {
         let bleManager = BleManager()
@@ -20,7 +22,9 @@ struct InstantHotspotApp: App {
         let inputServer = RemoteInputServer()
         let webcamReceiver = WebcamReceiver()
         let notifReceiver = NotificationSyncReceiver()
+        let mirrorReceiver = ScreenMirrorReceiver()
         let previewController = WebcamPreviewWindowController(receiver: webcamReceiver)
+        let mirrorWinController = ScreenMirrorWindowController(receiver: mirrorReceiver)
         Self.wireCallbacks(
             ble: bleManager,
             wifi: wifiJoiner,
@@ -29,7 +33,9 @@ struct InstantHotspotApp: App {
             remoteInput: inputServer,
             webcam: webcamReceiver,
             webcamPreview: previewController,
-            notifSync: notifReceiver
+            notifSync: notifReceiver,
+            screenMirror: mirrorReceiver,
+            screenMirrorWindow: mirrorWinController
         )
         _ble = StateObject(wrappedValue: bleManager)
         _wifi = StateObject(wrappedValue: wifiJoiner)
@@ -38,7 +44,9 @@ struct InstantHotspotApp: App {
         _remoteInput = StateObject(wrappedValue: inputServer)
         _webcam = StateObject(wrappedValue: webcamReceiver)
         _notifSync = StateObject(wrappedValue: notifReceiver)
+        _screenMirror = StateObject(wrappedValue: mirrorReceiver)
         self.webcamPreview = previewController
+        self.screenMirrorWindow = mirrorWinController
     }
 
     var body: some Scene {
@@ -334,6 +342,26 @@ struct InstantHotspotApp: App {
                                 .foregroundColor(.green)
                         }
                         HStack(spacing: 8) {
+                            if webcam.connectedDeviceName != nil {
+                                Button("Stop Webcam") {
+                                    webcam.disconnectActiveSession()
+                                    if ble.isConnected && !ble.isBusy {
+                                        ble.sendStopWebcam()
+                                    }
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("Start Webcam") {
+                                    webcamPreview.show()
+                                    ble.sendStartWebcam()
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(!ble.isConnected)
+                            }
                             Button("Preview") { webcamPreview.show() }
                                 .font(.caption2)
                                 .buttonStyle(.borderless)
@@ -362,6 +390,96 @@ struct InstantHotspotApp: App {
                             }
                             .font(.caption2)
                             .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Screen mirroring", isOn: $screenMirror.isEnabled)
+                        .font(.caption)
+                    if screenMirror.isEnabled {
+                        if !ble.pairedDevices.isEmpty {
+                            HStack {
+                                Text("Device")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Picker("", selection: Binding(
+                                    get: { ble.activeDeviceId ?? ble.pairedDevices.first?.id ?? "" },
+                                    set: { newId in
+                                        guard !newId.isEmpty, newId != ble.activeDeviceId else { return }
+                                        if screenMirror.connectedDeviceName != nil {
+                                            screenMirror.disconnectActiveSession()
+                                            if ble.isConnected && !ble.isBusy {
+                                                ble.sendStopMirror()
+                                            }
+                                        }
+                                        ble.selectDevice(id: newId)
+                                    }
+                                )) {
+                                    ForEach(ble.pairedDevices) { dev in
+                                        Text(dev.name).tag(dev.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.mini)
+                                .frame(width: 120)
+                            }
+                        }
+                        LabeledRow("Mirror", screenMirror.statusText)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        if screenMirror.videoSizeText != "—" {
+                            LabeledRow("Stream", "\(screenMirror.videoSizeText) · \(screenMirror.fpsText)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            if screenMirror.connectedDeviceName != nil {
+                                Button("Stop Mirror") {
+                                    screenMirror.disconnectActiveSession()
+                                    if ble.isConnected && !ble.isBusy {
+                                        ble.sendStopMirror()
+                                    }
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("Start Mirror") {
+                                    screenMirrorWindow.show()
+                                    ble.sendStartMirror()
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(!ble.isConnected)
+                            }
+                            Button("USB‑C") {
+                                screenMirror.enableUsbTunnel()
+                                screenMirrorWindow.show()
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                            Button("Window") { screenMirrorWindow.show() }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                        }
+                        HStack {
+                            Text("Bar reveal delay")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Picker("", selection: $screenMirror.barRevealDelay) {
+                                ForEach(ScreenMirrorReceiver.barRevealDelayOptions, id: \.self) { sec in
+                                    Text(sec == 0 ? "Instant" : String(format: "%.2gs", sec)).tag(sec)
+                                }
+                            }
+                            .labelsHidden()
+                            .controlSize(.mini)
+                            .frame(width: 82)
                         }
                     }
                 }
@@ -421,13 +539,29 @@ struct InstantHotspotApp: App {
         remoteInput: RemoteInputServer,
         webcam: WebcamReceiver,
         webcamPreview: WebcamPreviewWindowController,
-        notifSync: NotificationSyncReceiver
+        notifSync: NotificationSyncReceiver,
+        screenMirror: ScreenMirrorReceiver,
+        screenMirrorWindow: ScreenMirrorWindowController
     ) {
         uclipHub.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         uclipHub.onPasteboardWritten = { clipboard.noteExternalPasteboardWrite() }
         uclipHub.logTrace = { line in ble.logExternalTrace(line) }
         notifSync.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         notifSync.logTrace = { line in ble.logExternalTrace(line) }
+        screenMirror.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
+        screenMirror.logTrace = { line in ble.logExternalTrace(line) }
+        screenMirror.onDecodedFrame = { pixelBuffer in
+            screenMirrorWindow.updateFrame(pixelBuffer)
+        }
+        screenMirror.onDeviceConnected = {
+            screenMirrorWindow.show()
+        }
+        screenMirrorWindow.onWindowClosed = {
+            let stoppedId = screenMirror.disconnectActiveSession()
+            if let stoppedId, stoppedId == ble.activeDeviceId, ble.isConnected && !ble.isBusy {
+                ble.sendStopMirror()
+            }
+        }
         webcam.allDeviceKeysProvider = { KeychainStore.allDeviceKeysWithIds() }
         webcam.logTrace = { line in ble.logExternalTrace(line) }
         webcam.onDecodedFrame = { pixelBuffer in
@@ -442,6 +576,15 @@ struct InstantHotspotApp: App {
         ble.onHotspotConfirmedOn = {
             if wifi.autoConnectEnabled {
                 wifi.joinHotspot()
+            }
+        }
+        ble.onJoinMacRequested = {
+            wifi.clearStatus()
+            if wifi.hasSavedCredentials {
+                wifi.joinHotspot(force: true)
+            } else {
+                wifi.joinStatus = "Refreshing password from phone..."
+                ble.requestApCreds()
             }
         }
         ble.onApCredsReceived = { ssid, password in

@@ -202,6 +202,21 @@ final class WebcamReceiver: ObservableObject {
         }
     }
 
+    func disconnectActiveSession() {
+        netQueue.async { [weak self] in
+            guard let self else { return }
+            self.activeSession?.conn.cancel()
+            self.activeSession = nil
+            self.teardownDecoderOnNetQueue()
+        }
+        connectedDeviceName = nil
+        videoSizeText = "—"
+        fpsText = "—"
+        if isEnabled {
+            statusText = "Waiting on TCP \(Self.tcpPort)"
+        }
+    }
+
     private func startObsRelay() {
         guard let port = NWEndpoint.Port(rawValue: Self.obsRelayPort) else { return }
         do {

@@ -23,6 +23,7 @@ swiftc \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework CoreImage \
+  -framework AVFoundation \
   -framework UserNotifications \
   -framework ServiceManagement \
   -framework CryptoKit \
@@ -39,6 +40,10 @@ swiftc \
   "$DIR/Sources/WebcamReceiver.swift" \
   "$DIR/Sources/WebcamPreviewWindow.swift" \
   "$DIR/Sources/NotificationSyncReceiver.swift" \
+  "$DIR/Sources/ScreenMirrorReceiver.swift" \
+  "$DIR/Sources/ScreenMirrorAudioPlayer.swift" \
+  "$DIR/Sources/MirrorTrackpadGestures.swift" \
+  "$DIR/Sources/ScreenMirrorWindow.swift" \
   "$DIR/Sources/LaunchAtLogin.swift" \
   "$DIR/Sources/InstantHotspotApp.swift"
 

@@ -30,6 +30,9 @@ object HelperProtocol {
     const val TX_UNREGISTER_CLIP_LISTENER = 12
     const val TX_GET_CLIP_IMAGE = 13
     const val TX_SET_CLIP_IMAGE = 14
+    const val TX_START_MIRROR = 15
+    const val TX_STOP_MIRROR = 16
+    const val TX_MIRROR_STATUS = 17
     const val MAX_CLIP_IMAGE_BYTES = 8 * 1024 * 1024
     const val MAX_CLIP_TEXT_BYTES_LAN = 64 * 1024
 

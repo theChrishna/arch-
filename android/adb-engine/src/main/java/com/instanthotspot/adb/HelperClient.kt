@@ -402,6 +402,89 @@ class HelperClient {
         }
     }
 
+    data class MirrorStatusSnapshot(
+        val running: Boolean,
+        val status: String,
+        val error: String,
+        val width: Int,
+        val height: Int,
+    )
+
+    suspend fun startMirror(
+        host: String,
+        port: Int,
+        deviceName: String,
+        maxDim: Int,
+        bitrate: Int,
+        derivedKey: ByteArray,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                data.writeString(host)
+                data.writeInt(port)
+                data.writeString(deviceName)
+                data.writeInt(maxDim)
+                data.writeInt(bitrate)
+                data.writeByteArray(derivedKey)
+                val ok = binder.transact(HelperProtocol.TX_START_MIRROR, data, reply, 0)
+                if (!ok) error("Helper does not support screen mirroring (restart helper)")
+                reply.readException()
+                reply.readInt() == 1
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    suspend fun stopMirror(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder() ?: return@runCatching
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                binder.transact(HelperProtocol.TX_STOP_MIRROR, data, reply, 0)
+                reply.readException()
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
+    suspend fun getMirrorStatus(): Result<MirrorStatusSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val binder = HelperBinderHolder.getAliveBinder()
+                ?: error("Helper Binder not connected")
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperProtocol.BINDER_DESCRIPTOR)
+                val ok = binder.transact(HelperProtocol.TX_MIRROR_STATUS, data, reply, 0)
+                if (!ok) error("Helper does not support mirror status (restart helper)")
+                reply.readException()
+                val bundle = reply.readBundle(javaClass.classLoader)
+                    ?: error("Empty mirror status bundle")
+                MirrorStatusSnapshot(
+                    running = bundle.getBoolean("running", false),
+                    status = bundle.getString("status").orEmpty(),
+                    error = bundle.getString("error").orEmpty(),
+                    width = bundle.getInt("width", 0),
+                    height = bundle.getInt("height", 0),
+                )
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
     private fun parseStateLine(line: String): HelperStatusSnapshot {
         if (!line.startsWith("OK ")) error(line)
         val kv = parseKv(line.removePrefix("OK "))

@@ -21,11 +21,14 @@ data class BleUiState(
     val clipboardStatus: String = "Idle",
     val macEndpointHost: String? = null,
     val macEndpointPort: Int = 49555,
+    val remoteWebcamCommandSeq: Long = 0L,
+    val remoteWebcamStart: Boolean = false,
 )
 
 object BleStateBus {
     private val _state = MutableStateFlow(BleUiState())
     val state: StateFlow<BleUiState> = _state.asStateFlow()
+    @Volatile var appInForeground: Boolean = false
 
     fun update(transform: (BleUiState) -> BleUiState) {
         _state.update(transform)
