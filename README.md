@@ -2,7 +2,7 @@
 
 <img src="android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="104" height="104" alt="Instant Hotspot icon" />
 
-# Instant Hotspot
+# Archē
 
 **Your Android phone & tablet, natively wired into macOS — no root, no Shizuku, no cloud.**
 
